@@ -48,7 +48,7 @@ It needs 64-bit Windows 11, and no administrator rights.
 
 You need [Rust](https://rustup.rs) 1.83 or newer. Double-click `dev.cmd` once to build and install it. After that, whenever the code in this folder changes, LightBar builds the new version in the background and switches to it. It waits while a full-screen game is running. If a build fails, the bar you have keeps running and the error is in `build.log`.
 
-To publish a new version, raise `version` in `Cargo.toml` and push a tag such as `v1.5.0`. GitHub then builds the setup file and adds it to a release.
+To publish a new version, raise `version` in `Cargo.toml`, then make a [new release](https://github.com/Khndgai/lightbar/releases/new) with a new tag such as `v1.5.0`. GitHub builds the setup file and adds it a few minutes later.
 
 ## Good to know
 

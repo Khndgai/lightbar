@@ -40,6 +40,11 @@ jobs:
         with:
           name: LightBar-Setup
       - name: Publish
-        run: gh release create "$GITHUB_REF_NAME" LightBar-Setup.exe --repo "$GITHUB_REPOSITORY" --title "LightBar ${GITHUB_REF_NAME#v}" --notes "Download LightBar-Setup.exe below and open it."
+        run: |
+          # Made by hand on GitHub, or not there yet: either way it gets the file.
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --title "LightBar ${GITHUB_REF_NAME#v}" --notes "Download LightBar-Setup.exe below and open it."
+          gh release upload "$GITHUB_REF_NAME" LightBar-Setup.exe --clobber
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
