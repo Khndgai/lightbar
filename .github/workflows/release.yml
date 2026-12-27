@@ -1,0 +1,45 @@
+# Builds LightBar-Setup.exe. A tag such as v1.5.0 also publishes it.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test
+        run: cargo test --release --locked
+      - name: Build
+        run: cargo build --release --locked
+        env:
+          LIGHTBAR_DOWNLOAD: "1"
+          # Nothing extra to install: the C runtime goes in the program itself.
+          RUSTFLAGS: -C target-feature=+crt-static
+      - run: Copy-Item target/release/lightbar.exe LightBar-Setup.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LightBar-Setup
+          path: LightBar-Setup.exe
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: LightBar-Setup
+      - name: Publish
+        run: gh release create "$GITHUB_REF_NAME" LightBar-Setup.exe --repo "$GITHUB_REPOSITORY" --title "LightBar ${GITHUB_REF_NAME#v}" --notes "Download LightBar-Setup.exe below and open it."
+        env:
+          GH_TOKEN: ${{ github.token }}
