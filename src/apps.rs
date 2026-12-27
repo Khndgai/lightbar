@@ -613,6 +613,7 @@ pub struct Settings {
     pub clipboard: bool,
     pub previews: bool,
     pub levels: bool,
+    pub updates: bool,
     pub win_key: bool,
 }
 
@@ -645,6 +646,7 @@ impl Settings {
             win_key: find("win_key").is_none_or(|v| v == "1"),
             previews: find("previews").is_none_or(|v| v == "1"),
             levels: find("levels").is_none_or(|v| v == "1"),
+            updates: find("updates").is_none_or(|v| v == "1"),
             clipboard: find("clipboard").is_none_or(|v| v == "1"),
             replace: find("replace").is_none_or(|v| v == "1"),
             palette: find("colors").and_then(|v| v.parse().ok()).unwrap_or(0),
@@ -656,8 +658,8 @@ impl Settings {
     }
     pub fn save(&self) {
         let mut out = format!(
-            "top={}\nglass={}\ncity={}\nweather={}\nstats={}\nmusic={}\ncolors={}\nanimations={}\nreplace={}\nwin_key={}\npreviews={}\nclipboard={}\nlevels={}\n",
-            self.top as u8, self.glass, self.city, self.weather as u8, self.stats as u8, self.music as u8, self.palette, self.animations as u8, self.replace as u8, self.win_key as u8, self.previews as u8, self.clipboard as u8, self.levels as u8
+            "top={}\nglass={}\ncity={}\nweather={}\nstats={}\nmusic={}\ncolors={}\nanimations={}\nreplace={}\nwin_key={}\npreviews={}\nclipboard={}\nlevels={}\nupdates={}\n",
+            self.top as u8, self.glass, self.city, self.weather as u8, self.stats as u8, self.music as u8, self.palette, self.animations as u8, self.replace as u8, self.win_key as u8, self.previews as u8, self.clipboard as u8, self.levels as u8, self.updates as u8
         );
         for p in &self.pins {
             out += &format!("pin={p}\n");

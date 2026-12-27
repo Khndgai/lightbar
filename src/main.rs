@@ -10,6 +10,7 @@ mod dates;
 mod home;
 mod media;
 mod menu;
+mod net;
 mod network;
 mod osd;
 mod quick;
@@ -22,6 +23,7 @@ mod taskbar;
 mod theme;
 mod timers;
 mod tray;
+mod update;
 mod vinyl;
 mod wallpaper;
 mod weather;
@@ -40,7 +42,7 @@ use network::Network;
 use media::{Cmd, Place, Track, Update};
 use menu::{END, SUB, TICK};
 use stats::Stats;
-use panel::{Kind, Playing, Quick, View};
+use panel::{Kind, Playing, Quick, Stage, View};
 use theme::Theme;
 use timers::Timer;
 use weather::Weather;
@@ -70,12 +72,14 @@ const WM_TRAY: u32 = WM_APP + 9;
 const WM_QUICK: u32 = WM_APP + 10;
 const WM_BRIGHTNESS: u32 = WM_APP + 11;
 const WM_WIN_KEY: u32 = WM_APP + 12;
+const WM_UPDATE: u32 = WM_APP + 13;
 const TIMER_CLOCK: usize = 1;
 const TIMER_HOVER: usize = 8;
 const TIMER_COUNT: usize = 9;
 const TIMER_CLIP: usize = 10;
 const TIMER_PASTE: usize = 11;
 const TIMER_ALERT: usize = 12;
+const TIMER_OFFER: usize = 13;
 const TIMER_REFRESH: usize = 2;
 const TIMER_STATS: usize = 3;
 const TIMER_CHECK: usize = 5;
@@ -937,6 +941,38 @@ fn count_down(hwnd: HWND) {
     }
 }
 
+thread_local!(static OFFERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// Tell about a newer version. It never gets in the way of something else.
+fn offer_update(hwnd: HWND) {
+    let Some(version) = update::waiting() else { return };
+    let busy = with(|a| a.fullscreen) != Some(false) || panel::showing().is_some() || start::is_open();
+    unsafe {
+        // Later if busy; otherwise this is when it goes away again.
+        SetTimer(Some(hwnd), TIMER_OFFER, if busy { 60_000 } else { 30_000 }, None);
+    }
+    OFFERED.set(!busy);
+    if !busy {
+        show_update(version, Stage::Offer);
+    }
+}
+
+fn show_update(version: String, stage: Stage) {
+    if let Some((x, dpi, top)) = with(|a| (a.middle(Hit::Clock), a.dpi, a.settings.top)) {
+        panel::show(View::Update(version, stage), x, dpi, top);
+    }
+}
+
+pub fn update_now() {
+    if let (Some(version), Some(hwnd)) = (update::waiting(), with(|a| a.hwnd)) {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_OFFER);
+        }
+        show_update(version, Stage::Working);
+        update::install_now(hwnd, WM_UPDATE);
+    }
+}
+
 fn ring() {
     use windows::Win32::Media::Audio::*;
     unsafe {
@@ -1386,7 +1422,11 @@ fn right_click(hwnd: HWND, hit: Hit) {
     let sub = |name: &str| (0, format!("{SUB}{name}"));
     let end = || (0, END.to_string());
     let (previews, clips, levels) = with(|a| (a.settings.previews, a.settings.clipboard, a.settings.levels)).unwrap_or_default();
-    let mut items = vec![sub("Glass")];
+    let mut items = vec![];
+    if let Some(v) = update::waiting() {
+        items.extend([(36, format!("Update to LightBar {v}")), (0, String::new())]);
+    }
+    items.push(sub("Glass"));
     items.extend([(10, tick(glass == theme::BLURRED, blurred)), (11, tick(glass == theme::CLEAR, "Clear glass")), (12, tick(glass == theme::SOLID, "Solid"))]);
     items.extend([end(), sub("Colors")]);
     items.extend(theme::PALETTES.iter().enumerate().map(|(i, p)| (20 + i, tick(i == palette, p.0))));
@@ -1407,9 +1447,11 @@ fn right_click(hwnd: HWND, hit: Hit) {
         (1, if top { "Move bar to bottom" } else { "Move bar to top" }.to_string()),
         (30, tick(taskbar::is_hidden(), "Replace the Windows taskbar")),
         (9, tick(install::starts_with_windows(), "Start with Windows")),
-        (2, "Task Manager".into()),
-        (3, "Exit LightBar".into()),
     ]);
+    if update::DOWNLOADED {
+        items.push((37, tick(update::ON.load(Ordering::Relaxed), "Check for updates")));
+    }
+    items.extend([(2, "Task Manager".into()), (3, "Exit LightBar".into())]);
     let change = |f: &dyn Fn(&mut App)| {
         with(|a| {
             f(a);
@@ -1441,6 +1483,12 @@ fn right_click(hwnd: HWND, hit: Hit) {
             anim::ON.store(a.settings.animations, Ordering::Relaxed);
         }),
         32 => change(&|a| a.settings.previews = !previews),
+        36 => update_now(),
+        37 => {
+            let on = !update::ON.load(Ordering::Relaxed);
+            update::ON.store(on, Ordering::Relaxed);
+            change(&|a| a.settings.updates = on);
+        }
         35 => change(&|a| {
             a.settings.levels = !levels;
             share_keys(a);
@@ -1709,6 +1757,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if still {
                     panel::close();
                 }
+            }
+        }
+        WM_UPDATE if wp.0 == 1 => offer_update(hwnd),
+        WM_UPDATE => show_update(update::waiting().unwrap_or_default(), Stage::Failed),
+        WM_TIMER if wp.0 == TIMER_OFFER => {
+            let _ = KillTimer(Some(hwnd), TIMER_OFFER);
+            // Not answered: it stays in the right-click menu. Not shown yet: now.
+            if panel::showing() == Some(Kind::Update) {
+                panel::close();
+            } else if !OFFERED.get() {
+                offer_update(hwnd);
             }
         }
         WM_CLIPBOARDUPDATE => {
@@ -2079,6 +2138,7 @@ fn main() -> windows::core::Result<()> {
             clipboard::ON.store(a.settings.clipboard, Ordering::Relaxed);
             winkey::ON.store(a.settings.win_key, Ordering::Relaxed);
             share_keys(a);
+            update::ON.store(a.settings.updates, Ordering::Relaxed);
             if !a.timers.is_empty() {
                 SetTimer(Some(hwnd), TIMER_COUNT, 250, None);
             }
@@ -2099,6 +2159,7 @@ fn main() -> windows::core::Result<()> {
         install::add_shortcuts();
         install::register();
         install::watch_for_updates();
+        update::start(hwnd, WM_UPDATE);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {

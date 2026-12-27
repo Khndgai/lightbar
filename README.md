@@ -11,7 +11,7 @@ Windows may say **"Windows protected your PC"**, because the file isn't signed w
 
 - **Set your city:** right-click the bar, then **Change weather city...**
 - **Open it with Windows:** right-click the bar, then **Start with Windows**.
-- **Update:** download and open the newest setup file. Your settings stay.
+- **Update:** LightBar looks for a new version twice a day and asks before installing it. You can turn that off in its right-click menu. Your settings stay.
 - **Remove it:** Settings > Apps > Installed apps > LightBar > Uninstall. The Windows taskbar comes back, as it does whenever LightBar closes.
 
 It needs 64-bit Windows 11, and no administrator rights.
@@ -59,6 +59,8 @@ To make the glass clearer or darker, change `TINT_BLURRED` / `TINT_CLEAR` in `sr
 Blurred glass needs Settings > Personalization > Colors > Transparency effects. Without it you get clear glass.
 
 Weather data: [Open-Meteo](https://open-meteo.com) (CC BY 4.0). The city name and its coordinates are sent there every half hour.
+
+Update checks only ask GitHub for the newest version number; nothing about you or your PC is sent along.
 
 Clipboard history is kept in memory only and is gone when LightBar closes. Texts that password managers mark as private are skipped.
 

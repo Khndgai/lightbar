@@ -45,6 +45,17 @@ jobs:
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
             gh release create "$GITHUB_REF_NAME" --title "LightBar ${GITHUB_REF_NAME#v}" --notes "Download LightBar-Setup.exe below and open it."
           gh release upload "$GITHUB_REF_NAME" LightBar-Setup.exe --clobber
+          # Tells installed copies about this version; last, so the file is there.
+          echo "${GITHUB_REF_NAME#v} $(sha256sum LightBar-Setup.exe | cut -d' ' -f1)" > latest.txt
+          gh release upload "$GITHUB_REF_NAME" latest.txt --clobber
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+
+  # Do what an installed copy does: find this version, fetch it and check it.
+  check:
+    needs: release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --release --locked -- --ignored

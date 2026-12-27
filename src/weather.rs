@@ -1,12 +1,14 @@
 //! Current weather from Open-Meteo (free, no account). Fetched on a short-lived
 //! thread every half hour; only the city name and its position are sent.
-use std::ffi::c_void;
 use windows::{
-    core::{w, HSTRING, PCWSTR},
-    Win32::{Foundation::*, Networking::WinHttp::*, UI::WindowsAndMessaging::PostMessageW},
+    core::{w, PCWSTR},
+    Win32::{Foundation::*, UI::WindowsAndMessaging::PostMessageW},
 };
 
-use crate::canvas::{rect, Canvas};
+use crate::{
+    canvas::{rect, Canvas},
+    net,
+};
 
 #[derive(Clone)]
 pub struct Weather {
@@ -207,40 +209,8 @@ fn number(json: &str, key: &str) -> Option<f64> {
     rest[..end].parse().ok()
 }
 
-struct Handle(*mut c_void);
-impl Handle {
-    fn new(h: *mut c_void) -> Option<Self> {
-        (!h.is_null()).then_some(Handle(h))
-    }
-}
-impl Drop for Handle {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = WinHttpCloseHandle(self.0);
-        }
-    }
-}
-
 fn get(host: PCWSTR, path: &str) -> Option<String> {
-    unsafe {
-        let s = Handle::new(WinHttpOpen(w!("LightBar"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0))?;
-        let _ = WinHttpSetTimeouts(s.0, 10_000, 10_000, 10_000, 10_000);
-        let c = Handle::new(WinHttpConnect(s.0, host, 443, 0))?;
-        let r = Handle::new(WinHttpOpenRequest(c.0, w!("GET"), &HSTRING::from(path), None, None, std::ptr::null(), WINHTTP_FLAG_SECURE))?;
-        WinHttpSendRequest(r.0, None, None, 0, 0, 0).ok()?;
-        WinHttpReceiveResponse(r.0, std::ptr::null_mut()).ok()?;
-        let mut body = Vec::new();
-        let mut buf = [0u8; 4096];
-        while body.len() < 256 * 1024 {
-            let mut n = 0;
-            WinHttpReadData(r.0, buf.as_mut_ptr() as _, buf.len() as u32, &mut n).ok()?;
-            if n == 0 {
-                break;
-            }
-            body.extend_from_slice(&buf[..n as usize]);
-        }
-        String::from_utf8(body).ok()
-    }
+    String::from_utf8(net::get(host, 443, path, 256 * 1024)?).ok()
 }
 
 #[cfg(test)]

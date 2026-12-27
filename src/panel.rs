@@ -45,6 +45,7 @@ pub enum Kind {
     Calendar,
     Forecast,
     Alert,
+    Update,
 }
 
 pub enum View {
@@ -55,6 +56,15 @@ pub enum View {
     Calendar(i32, i32),
     Forecast(Option<Box<Weather>>),
     Alert(String),
+    /// A newer LightBar.
+    Update(String, Stage),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Stage {
+    Offer,
+    Working,
+    Failed,
 }
 
 /// The song in the now playing panel and on the home page.
@@ -112,6 +122,7 @@ enum Act {
     Notifications,
     City,
     Dismiss,
+    Update,
     OpenPlayer,
     Shuffle,
     Previous,
@@ -166,12 +177,13 @@ impl View {
             View::Calendar(..) => Kind::Calendar,
             View::Forecast(_) => Kind::Forecast,
             View::Alert(_) => Kind::Alert,
+            View::Update(..) => Kind::Update,
         }
     }
     /// Those you click to open take the keyboard; the others must not
     /// interrupt what you are doing.
     fn takes_focus(&self) -> bool {
-        !matches!(self, View::Previews { .. } | View::Alert(_))
+        !matches!(self, View::Previews { .. } | View::Alert(_) | View::Update(..))
     }
 }
 
@@ -212,6 +224,7 @@ impl Panel {
             Some(View::Forecast(Some(w))) => (408, 226 + w.days.len() as i32 * 34 + 14),
             Some(View::Forecast(None)) => (300, 130),
             Some(View::Alert(_)) => (320, 84),
+            Some(View::Update(..)) => (340, 132),
             None => (10, 10),
         };
         (self.px(w), self.px(h))
@@ -273,6 +286,7 @@ impl Panel {
             Some(View::Forecast(Some(f))) => self.paint_forecast(&mut c, f, w),
             Some(View::Forecast(None)) => self.paint_no_weather(&mut c, w),
             Some(View::Alert(what)) => self.paint_alert(&mut c, what, w, h),
+            Some(View::Update(version, stage)) => self.paint_update(&mut c, version, *stage, w, h),
             None => {}
         }
         self.view = view;
@@ -668,6 +682,34 @@ impl Panel {
         self.spots.push((Act::Dismiss, rect(0, 0, w, h)));
     }
 
+    fn paint_update(&mut self, c: &mut Canvas, version: &str, stage: Stage, w: i32, h: i32) {
+        let t = self.theme;
+        let (pad, s) = (self.px(16), self.px(40));
+        let dot = rect(pad, pad, s, s);
+        c.fade(dot, self.px(12) as f32, (t.wash[0], t.wash[2]), 0.95);
+        c.text(self.fonts[3], "\u{E896}", dot, 0xFFFFFF, DT_CENTER);
+        let x = dot.right + self.px(14);
+        let under = match stage {
+            Stage::Offer => "Your settings and notes stay.",
+            Stage::Working => "Downloading. It restarts by itself.",
+            Stage::Failed => "That didn't work. Check your internet.",
+        };
+        c.text(self.fonts[0], &format!("LightBar {version} is ready"), rect(x, pad - self.px(1), w - x - pad, self.px(22)), t.fg, DT_LEFT);
+        c.text(self.fonts[1], under, rect(x, pad + self.px(21), w - x - pad, self.px(20)), t.dim, DT_LEFT);
+        if stage == Stage::Working {
+            return;
+        }
+        let (gap, tall) = (self.px(8), self.px(36));
+        let wide = (w - pad * 2 - gap) / 2;
+        let y = h - pad - tall;
+        self.button(c, Act::Dismiss, rect(pad, y, wide, tall), "Later", 0);
+        let yes = rect(pad + wide + gap, y, wide, tall);
+        let light = |rgb| lerp(rgb, 0xFFFFFF, 0.08 + 0.12 * self.glow(Act::Update));
+        c.fade(yes, self.px(10) as f32, (light(t.wash[0]), light(t.wash[1])), 0.95);
+        c.text(self.fonts[0], if stage == Stage::Failed { "Try again" } else { "Update" }, yes, 0xFFFFFF, DT_CENTER);
+        self.spots.push((Act::Update, yes));
+    }
+
     fn act_at(&self, x: i32, y: i32) -> Option<Act> {
         self.spots.iter().find(|s| inside(&s.1, x, y)).map(|s| s.0)
     }
@@ -1053,6 +1095,7 @@ fn click(hwnd: HWND, act: Act) {
             crate::ask_city();
         }
         Act::Dismiss => close(),
+        Act::Update => crate::update_now(),
         Act::OpenPlayer => {
             close();
             crate::open_player();

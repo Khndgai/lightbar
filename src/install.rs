@@ -37,7 +37,7 @@ fn home() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("LightBar").join("lightbar.exe"))
 }
 
-fn is_installed() -> bool {
+pub fn is_installed() -> bool {
     match (std::env::current_exe(), home()) {
         (Ok(me), Some(home)) => apps::same(&me.to_string_lossy(), &home.to_string_lossy()),
         _ => false,
@@ -62,7 +62,7 @@ pub fn set_up() -> bool {
         let copied = if same { Ok(0) } else { std::fs::copy(&me, &home) };
         copied.and_then(|_| Command::new(&home).spawn()).map(|_| ())
     } else {
-        switch_to(&me)
+        std::fs::read(&me).and_then(switch_to)
     };
     if let Err(e) = started {
         ask(&format!("LightBar couldn't be installed.\n\n{e}"), MB_ICONERROR);
@@ -225,7 +225,7 @@ pub fn watch_for_updates() {
                 while BUSY.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_secs(5));
                 }
-                let _ = switch_to(&built);
+                let _ = std::fs::read(&built).and_then(switch_to);
             }
         }
     });
@@ -256,9 +256,8 @@ fn build(project: &Path) -> bool {
 }
 
 /// Windows lets a running program be renamed, just not overwritten.
-fn switch_to(built: &Path) -> std::io::Result<()> {
+pub fn switch_to(new: Vec<u8>) -> std::io::Result<()> {
     let home = home().ok_or(std::io::ErrorKind::NotFound)?;
-    let new = std::fs::read(built)?;
     if std::fs::read(&home).is_ok_and(|old| old == new) {
         return Ok(()); // nothing really changed
     }
