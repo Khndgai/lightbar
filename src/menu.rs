@@ -253,7 +253,10 @@ fn open(rows: Vec<Row>, spot: Spot, dpi: i32) -> Option<HWND> {
             unsafe {
                 let _ = GetWindowRect(owner, &mut o);
             }
-            let is_bar = o.bottom - o.top < l.px(90);
+            if crate::is_bar(owner) {
+                o = crate::bar_place(); // it may still be sliding
+            }
+            let is_bar = crate::is_bar(owner);
             let (above, below) = if is_bar { (o.top - gap - h, o.bottom + gap) } else { (m.y - h, m.y) };
             let up = if is_bar { o.top - s.top > s.bottom - o.bottom } else { below + h > s.bottom - gap };
             l.slide.1 = l.px(if up { 18 } else { -18 }) as f32;
@@ -381,6 +384,10 @@ fn clicked_away() -> bool {
         let _ = GetCursorPos(&mut m);
         pressed.contains(&true) && GetWindowThreadProcessId(WindowFromPoint(m), None) != GetCurrentThreadId()
     }
+}
+
+pub fn is_open() -> bool {
+    BUSY.get()
 }
 
 /// Shows a menu at the mouse and returns the chosen id (0 = nothing). An empty

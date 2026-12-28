@@ -1,12 +1,13 @@
 //! Start menu categories: sorting apps the first time, and saving changes.
 use std::path::PathBuf;
 
-use crate::apps::{self, Key};
+use crate::apps::{self, Key, Pin};
 
 pub struct Entry {
     pub key: Key,
     pub name: String,
     pub target: String, // what a shortcut runs, when known
+    pub pin: Pin,       // for putting it on the bar
 }
 
 pub struct Category {
@@ -168,7 +169,7 @@ mod tests {
 
     #[test]
     fn sorts_by_whole_words_and_by_shortcut_target() {
-        let e = |name: &str, target: &str| Entry { key: format!("app:{name}"), name: name.into(), target: target.into() };
+        let e = |name: &str, target: &str| Entry { key: format!("app:{name}"), name: name.into(), target: target.into(), pin: apps::as_pin("") };
         let list = [
             e("Word", ""), e("WordPad", ""), e("Access", ""), e("Aim Lab", ""), e("Uninstall Steam", ""),
             e("Hollow Knight", "steam://rungameid/367520"), e("Discord", ""), e("Paint", ""), e("Apache NetBeans", ""),

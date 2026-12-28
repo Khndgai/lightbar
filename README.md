@@ -9,9 +9,8 @@ A light, glassy taskbar and start menu for Windows 11, written in Rust. It can r
 
 Windows may say **"Windows protected your PC"**, because the file isn't signed with a paid certificate. If you trust it, choose **More info**, then **Run anyway**. The file is built by GitHub straight from the code here; you can see each build under [Actions](https://github.com/Khndgai/lightbar/actions).
 
-- **Set your city:** right-click the bar, then **Change weather city...**
-- **Open it with Windows:** right-click the bar, then **Start with Windows**.
-- **Update:** LightBar looks for a new version twice a day and asks before installing it. You can turn that off in its right-click menu. Your settings stay.
+- **Make it yours:** open the menu (Windows key) and click **Settings**: icon sizes, bar height, hiding the bar, colors, weather city, Start with Windows, and the apps on the taskbar.
+- **Update:** LightBar looks for a new version twice a day and asks before installing it. You can turn that off in Settings. Your settings stay.
 - **Remove it:** Settings > Apps > Installed apps > LightBar > Uninstall. The Windows taskbar comes back, as it does whenever LightBar closes.
 
 It needs 64-bit Windows 11, and no administrator rights.
@@ -21,20 +20,24 @@ It needs 64-bit Windows 11, and no administrator rights.
 | Action | Result |
 |---|---|
 | Windows key, Ctrl+Esc, or click the dots | Start menu: type to search, Tab switches category |
+| Settings, in the menu | Icon sizes, bar height, position, colors, what the bar shows, and everything that can be switched on or off |
+| Hide when not in use (Settings) | The bar slides away; touch the edge of the screen or press the Windows key to bring it back |
+| Settings > Add apps | Choose apps, files or folders for the taskbar |
+| Drag a tile from the menu onto the bar | Add it to the taskbar |
 | Drag an app on the bar | Move it |
 | Drag a tile in the menu | Move it, or drop it on a category |
 | Point at an open app | Window previews: click to switch, middle-click or the cross to close |
 | Type `timer 10m tea` in the menu | Start a timer; click it on the bar to pause, add a minute or cancel |
 | Clipboard, in the menu | The last 25 texts you copied: click one to paste it, right-click for more |
-| Right-click an app or file in the menu | Choose which categories it is in |
+| Right-click an app or file in the menu | Add it to the taskbar, or choose which categories it is in |
 | Right-click a category | Rename or delete it |
 | Music | Click the cover to open the player, or use previous / play / next |
 | Click an app | Open, switch to, or minimise it (a list appears if it has several windows) |
 | Middle-click an app | New window |
-| Right-click an app | Pin, unpin, close |
+| Right-click an app | Keep on or remove from the taskbar, close |
 | Volume | Scroll to change, click for the volume of each app and the output device, middle-click to mute |
 | Click the song | Now playing: large cover, seek, shuffle and repeat; click the cover to open the player |
-| Volume keys | LightBar's own slider (switch it off under Show) |
+| Volume keys | LightBar's own slider (switch it off in Settings) |
 | Click your picture or the banner in the menu | Change picture, banner, name, and what the page shows |
 | Type `note buy milk` in the menu | Add a note; click a note to tick it off |
 | Clock | Calendar, with a button for notifications |
@@ -42,7 +45,7 @@ It needs 64-bit Windows 11, and no administrator rights.
 | Click the weather | Forecast by hour and day |
 | Click CPU / RAM | Task Manager |
 | Click the small arrow | Slide the tray icons out, or away again |
-| Right-click empty space | Replace the Windows taskbar, Animations, Glass style, colors, weather city, show or hide things, Clipboard history, Windows key, move, Exit |
+| Right-click empty space | Glass style, colors, show or hide things, add apps, hide when not in use, move, Settings, Exit |
 
 ## Building it yourself
 
@@ -72,6 +75,6 @@ Animation speed is set at the top of `src/anim.rs` (`QUICK`, `NORMAL`, `SLOW`).
 
 Replacing the Windows taskbar only hides it. A tiny second `lightbar.exe` waits in the background and brings it back if LightBar closes or crashes. If it ever goes missing: Ctrl+Shift+Esc, right-click Windows Explorer, Restart.
 
-Code: `start_page.rs` and `home.rs` (the menu's home page), `vinyl.rs`, `quick.rs` (Wi-Fi, Bluetooth, night light, brightness), `osd.rs` (volume and brightness slider), `menu.rs` (right-click menus), `panel.rs` (previews, volume, calendar, forecast), `clipboard.rs`, `timers.rs`, `dates.rs`, `winkey.rs` (Windows key), `tray.rs` (tray icons), `taskbar.rs` (replacing the Windows taskbar), `network.rs`, `install.rs` (shortcuts, updates), `anim.rs` (motion), `wallpaper.rs` (wallpaper colors), `media.rs` (music), `categories.rs` (sorting apps), `weather.rs`, `stats.rs` (CPU and memory), `start.rs` (start menu), `theme.rs` (colours, glass), `main.rs` (bar, input, docking), `apps.rs` (windows, icons, pins), `audio.rs` (volume), `canvas.rs` (drawing).
+Code: `start_settings.rs` (the settings page), `start_page.rs` and `home.rs` (the menu's home page), `vinyl.rs`, `quick.rs` (Wi-Fi, Bluetooth, night light, brightness), `osd.rs` (volume and brightness slider), `menu.rs` (right-click menus), `panel.rs` (previews, volume, calendar, forecast), `clipboard.rs`, `timers.rs`, `dates.rs`, `winkey.rs` (Windows key), `tray.rs` (tray icons), `taskbar.rs` (replacing the Windows taskbar), `network.rs`, `install.rs` (shortcuts, updates), `anim.rs` (motion), `wallpaper.rs` (wallpaper colors), `media.rs` (music), `categories.rs` (sorting apps), `weather.rs`, `stats.rs` (CPU and memory), `start.rs` (start menu), `theme.rs` (colours, glass), `main.rs` (bar, input, docking), `apps.rs` (windows, icons, pins), `audio.rs` (volume), `canvas.rs` (drawing).
 
 If an animation stutters: put an empty file called `frames.on` next to this one and restart the bar. It then writes frame timings (nothing else) to `frames.log`. Delete `frames.on` to stop.

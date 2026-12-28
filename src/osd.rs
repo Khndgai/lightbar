@@ -30,7 +30,6 @@ pub enum What {
 
 struct Osd {
     hwnd: HWND,
-    bar: HWND,
     dpi: i32,
     on_top: bool,
     theme: Theme,
@@ -122,7 +121,7 @@ pub fn slider(c: &mut Canvas, t: &Theme, (x0, x1, y): (i32, i32, i32), level: f3
     c.fade_at([at - k, y - k, at + k, y + k], k, (0xFFFFFF, 0xFFFFFF), strength);
 }
 
-pub fn create(bar: HWND, inst: HINSTANCE) -> windows::core::Result<()> {
+pub fn create(inst: HINSTANCE) -> windows::core::Result<()> {
     unsafe {
         let class = w!("LightBarLevel");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst, hCursor: LoadCursorW(None, IDC_ARROW)?, lpszClassName: class, ..Default::default() });
@@ -130,7 +129,6 @@ pub fn create(bar: HWND, inst: HINSTANCE) -> windows::core::Result<()> {
         let hwnd = CreateWindowExW(ex, class, &HSTRING::from("LightBar level"), WS_POPUP, 0, 0, 10, 10, None, None, Some(inst), None)?;
         OSD.set(Some(Osd {
             hwnd,
-            bar,
             dpi: 0,
             on_top: false,
             theme: Theme::read(),
@@ -151,7 +149,7 @@ pub fn create(bar: HWND, inst: HINSTANCE) -> windows::core::Result<()> {
 
 /// Show a level, or change the one that is showing.
 pub fn show(what: What, level: f32, muted: bool, dpi: i32, on_top: bool) {
-    let Some((hwnd, bar, fresh, size, gap)) = with(|o| {
+    let Some((hwnd, fresh, size, gap)) = with(|o| {
         if o.dpi != dpi {
             o.dpi = dpi;
             for f in o.fonts.iter().filter(|f| !f.is_invalid()) {
@@ -171,14 +169,13 @@ pub fn show(what: What, level: f32, muted: bool, dpi: i32, on_top: bool) {
         }
         (o.what, o.level, o.muted, o.on_top) = (what, level, muted, on_top);
         o.redraw();
-        (o.hwnd, o.bar, fresh, (o.px(260), o.px(48)), o.px(8))
+        (o.hwnd, fresh, (o.px(260), o.px(48)), o.px(8))
     }) else {
         return;
     };
     unsafe {
         if fresh {
-            let mut b = RECT::default();
-            let _ = GetWindowRect(bar, &mut b);
+            let b = crate::bar_place();
             let y = if on_top { b.bottom + gap } else { b.top - gap - size.1 };
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), (b.left + b.right - size.0) / 2, y, size.0, size.1, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             let _ = InvalidateRect(Some(hwnd), None, false);

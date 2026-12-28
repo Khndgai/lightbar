@@ -22,7 +22,10 @@ pub enum Spot {
     Player,
     Note(usize),
     NewNote,
+    Set(Act),
 }
+
+use super::prefs::Act;
 
 const HERO: i32 = 104;
 const PLAYER: (i32, i32) = (340, 188);
@@ -198,7 +201,7 @@ impl Menu {
 
     pub fn spot_at(&self, x: i32, y: i32) -> Option<Spot> {
         let (top, bottom) = self.body();
-        if !self.on_home() || y < top || y >= bottom {
+        if !(self.on_home() || self.on_settings()) || y < top || y >= bottom {
             return None;
         }
         self.page.spots.iter().find(|s| inside(&s.1, x, y - top + self.motion.scroll.at.round() as i32)).map(|s| s.0)
@@ -483,6 +486,7 @@ pub fn click(hwnd: HWND, spot: Spot) {
             m.redraw();
         })),
         Spot::NewNote => drop(with(|m| m.type_note(None))),
+        Spot::Set(a) => prefs::click(hwnd, a),
     }
 }
 

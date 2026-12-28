@@ -506,6 +506,7 @@ const fn prop(fmtid: u128, pid: u32) -> PROPERTYKEY {
 const PACKAGE_FOLDER: PROPERTYKEY = prop(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3, 15);
 const SMALL_LOGO: PROPERTYKEY = prop(0x86d40b4d_9069_443c_819a_2a54090dccec, 2);
 
+const LINK_ARGUMENTS: PROPERTYKEY = prop(0x436f2667_14e2_4feb_b30a_146c53b5b674, 100);
 const LINK_TARGET: PROPERTYKEY = prop(0xb9b4b3fc_2b51_4a42_b5d8_324146afcf25, 2);
 
 /// What a start menu shortcut runs, e.g. "steam://rungameid/..." for a game.
@@ -596,10 +597,82 @@ pub fn load_icon(key: &str, window: Option<HWND>, px: i32) -> Option<Icon> {
     }
 }
 
+// ---------- pins ----------
+
+/// An app on the bar, and which windows belong to it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pin {
+    pub key: Key,
+    /// Folder and name of the program behind a launcher such as Discord's.
+    stub: Option<(String, String)>,
+}
+
+impl Pin {
+    /// Is `other` this same app?
+    pub fn covers(&self, other: &str) -> bool {
+        if same(&self.key, other) {
+            return true;
+        }
+        let split = |k: &str| k.rsplit_once('\\').map(|(d, n)| (d.to_lowercase(), n.to_lowercase()));
+        let Some((dir, name)) = self.stub.clone().or_else(|| split(&self.key)) else { return false };
+        // These run from a folder per version, next to the launcher.
+        split(other).is_some_and(|(d, n)| n == name && d.strip_prefix(&dir).is_some_and(|rest| rest.starts_with("\\app-")))
+    }
+}
+
+/// The start menu knows desktop apps by another name than their windows do, so
+/// find out which program is behind one.
+pub fn as_pin(key: &str) -> Pin {
+    if !key.starts_with("app:") {
+        return Pin { key: key.into(), stub: None };
+    }
+    let item: Option<IShellItem2> = unsafe { SHCreateItemFromParsingName(&HSTRING::from(shell_path(key)), None).ok() };
+    let read = |k: &PROPERTYKEY| unsafe {
+        let Some(s) = item.as_ref().and_then(|i| i.GetString(k).ok()) else { return String::new() };
+        let v = s.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(s.0 as _));
+        v
+    };
+    let target = read(&LINK_TARGET);
+    if !Path::new(&target).is_file() {
+        return Pin { key: key.into(), stub: None };
+    }
+    pin_for(key, &target, &read(&LINK_ARGUMENTS))
+}
+
+fn pin_for(key: &str, target: &str, args: &str) -> Pin {
+    let low = target.to_lowercase();
+    let mut pin = Pin { key: key.into(), stub: None };
+    if low.ends_with("\\update.exe") {
+        // Update.exe --processStart Discord.exe
+        let mut words = args.split_whitespace().skip_while(|w| !w.eq_ignore_ascii_case("--processStart")).skip(1);
+        let name = words.next().map(|n| n.trim_matches('"').to_lowercase());
+        pin.stub = name.zip(low.rsplit_once('\\')).map(|(n, (dir, _))| (dir.into(), n));
+    } else if low.ends_with(".exe") && args.trim().is_empty() {
+        pin.key = target.into();
+    }
+    pin
+}
+
 // ---------- saved settings ----------
 
+/// Smallest and largest sizes that can be chosen.
+pub const ICON: (i32, i32) = (16, 48);
+pub const HEIGHT: (i32, i32) = (36, 72);
+pub const TILE: (i32, i32) = (28, 64);
+/// The bar is at least this much higher than its icons.
+pub const ROOM: i32 = 12;
+
+
+#[derive(Clone)]
 pub struct Settings {
     pub pins: Vec<Key>,
+    /// Sizes before scaling: icons on the bar, the bar itself, icons in the menu.
+    pub icon: i32,
+    pub height: i32,
+    pub tile: i32,
+    /// Slide out of the way while the mouse is elsewhere.
+    pub auto_hide: bool,
     pub top: bool,
     pub glass: u8,
     pub city: String,
@@ -631,11 +704,16 @@ impl Settings {
         let find = |k: &str| {
             text.iter().flat_map(|t| t.lines()).find_map(|l| l.strip_prefix(k)?.strip_prefix('=')).map(String::from)
         };
-        let s = Settings {
+        let size = |k: &str, (least, most): (i32, i32), normal: i32| find(k).and_then(|v| v.parse().ok()).unwrap_or(normal).clamp(least, most);
+        let mut s = Settings {
             pins: match &text {
                 Some(t) => t.lines().filter_map(|l| l.strip_prefix("pin=")).map(String::from).collect(),
                 None => import_pins(),
             },
+            icon: size("icon_size", ICON, 24),
+            height: size("bar_height", HEIGHT, 44),
+            tile: size("menu_icon_size", TILE, 40),
+            auto_hide: find("auto_hide").is_some_and(|v| v == "1"),
             top: find("top").is_some_and(|v| v == "1"),
             glass: find("glass").and_then(|v| v.parse().ok()).unwrap_or(0),
             city: find("city").unwrap_or_else(|| "Ulaanbaatar".into()),
@@ -651,6 +729,7 @@ impl Settings {
             replace: find("replace").is_none_or(|v| v == "1"),
             palette: find("colors").and_then(|v| v.parse().ok()).unwrap_or(0),
         };
+        s.icon = s.icon.min(s.height - ROOM);
         if text.is_none() {
             s.save();
         }
@@ -661,6 +740,7 @@ impl Settings {
             "top={}\nglass={}\ncity={}\nweather={}\nstats={}\nmusic={}\ncolors={}\nanimations={}\nreplace={}\nwin_key={}\npreviews={}\nclipboard={}\nlevels={}\nupdates={}\n",
             self.top as u8, self.glass, self.city, self.weather as u8, self.stats as u8, self.music as u8, self.palette, self.animations as u8, self.replace as u8, self.win_key as u8, self.previews as u8, self.clipboard as u8, self.levels as u8, self.updates as u8
         );
+        out += &format!("icon_size={}\nbar_height={}\nmenu_icon_size={}\nauto_hide={}\n", self.icon, self.height, self.tile, self.auto_hide as u8);
         for p in &self.pins {
             out += &format!("pin={p}\n");
         }
@@ -736,6 +816,25 @@ mod tests {
             photo_turn(&head[..n]); // cut short: no crash
         }
         assert_eq!(photo_turn(b"\x89PNG"), None);
+    }
+
+    #[test]
+    fn finds_the_program_behind_a_shortcut() {
+        let plain = pin_for("app:Chrome", "C:\\Google\\chrome.exe", "");
+        assert_eq!(plain.key, "C:\\Google\\chrome.exe");
+        assert!(plain.covers("c:\\google\\Chrome.exe"));
+        let web = pin_for("app:Chrome._crx_abc", "C:\\Google\\chrome_proxy.exe", "--app-id=abc");
+        assert_eq!(web.key, "app:Chrome._crx_abc");
+        assert!(!web.covers("C:\\Google\\chrome.exe"));
+        let discord = pin_for("app:com.squirrel.Discord", "C:\\L\\Discord\\Update.exe", "--processStart Discord.exe");
+        assert_eq!(discord.key, "app:com.squirrel.Discord");
+        assert!(discord.covers("C:\\L\\Discord\\app-1.0.9\\Discord.exe"));
+        assert!(!discord.covers("C:\\L\\Discord\\app-1.0.9\\Updater.exe"));
+        assert!(!discord.covers("C:\\L\\DiscordCanary\\app-1.0.9\\Discord.exe"));
+        let hub = Pin { key: "C:\\L\\Hub\\Hub.exe".into(), stub: None };
+        assert!(hub.covers("C:\\L\\Hub\\app-3.1\\Hub.exe"));
+        assert!(!hub.covers("C:\\L\\Other\\Hub.exe"));
+        assert_eq!(pin_for("app:x", "C:\\a\\Update.exe", "").stub, None);
     }
 
     #[test]

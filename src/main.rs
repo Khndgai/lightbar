@@ -29,7 +29,7 @@ mod wallpaper;
 mod weather;
 mod winkey;
 
-use std::{cell::RefCell, collections::HashMap,
+use std::{cell::{Cell, RefCell}, collections::HashMap,
     mem::size_of,
     sync::{atomic::Ordering, OnceLock},
 };
@@ -80,6 +80,7 @@ const TIMER_CLIP: usize = 10;
 const TIMER_PASTE: usize = 11;
 const TIMER_ALERT: usize = 12;
 const TIMER_OFFER: usize = 13;
+const TIMER_AWAY: usize = 14;
 const TIMER_REFRESH: usize = 2;
 const TIMER_STATS: usize = 3;
 const TIMER_CHECK: usize = 5;
@@ -87,7 +88,6 @@ const TIMER_DOCK: usize = 7;
 const HSHELL_LANGUAGE_CHANGED: u32 = 8;
 const TIMER_WEATHER: usize = 4;
 const STATS_EVERY_MS: u32 = 2000;
-const BAR_HEIGHT: i32 = 44;
 /// Album art.
 const ART: i32 = 28;
 /// Space around the floating bar.
@@ -101,6 +101,14 @@ const GUID_BATTERY_PERCENTAGE_REMAINING: windows::core::GUID =
 
 static SHELLHOOK: OnceLock<u32> = OnceLock::new();
 static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
+
+thread_local! {
+    /// Where the bar belongs on the screen, also while it is out of sight.
+    static PLACE: Cell<RECT> = const { Cell::new(RECT { left: 0, top: 0, right: 0, bottom: 0 }) };
+    static BAR: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    /// Is a strip of the screen kept free for the bar?
+    static RESERVED: Cell<bool> = const { Cell::new(false) };
+}
 
 thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
 
@@ -212,6 +220,14 @@ struct App {
     /// Don't show previews again for this app until the mouse has left it.
     no_preview: Option<Key>,
     paste_to: HWND,
+    pinned: Vec<apps::Pin>,
+    /// The icon size last asked for, per app.
+    asked_px: HashMap<Key, i32>,
+    /// Out of sight, or on its way there, until the mouse comes back.
+    away: bool,
+    out: Spring,
+    /// An invisible line along the edge that notices the mouse.
+    edge: HWND,
 }
 
 impl App {
@@ -272,6 +288,7 @@ impl App {
         // EnumWindows lists front-to-back; reversed gives a steadier order.
         for h in windows.into_iter().rev() {
             let Some(key) = self.keys.get(h) else { continue };
+            let key = self.pinned.iter().find(|p| p.covers(&key)).map_or(key, |p| p.key.clone());
             let i = groups.iter().position(|g| apps::same(&g.key, &key)).unwrap_or_else(|| {
                 groups.push(Group { key, name: String::new(), windows: vec![], pinned: false, attention: false });
                 groups.len() - 1
@@ -281,11 +298,12 @@ impl App {
         }
         groups.retain(|g| g.pinned || !g.windows.is_empty());
 
-        let size = self.px(24);
+        let size = self.px(self.settings.icon);
         for g in &mut groups {
             g.windows.sort_by_key(|h| h.0 as isize); // stable menu order
             g.name = self.names.entry(g.key.clone()).or_insert_with(|| apps::short_name(&g.key)).clone();
-            if !self.icons.contains_key(&g.key) && !self.waiting.contains(&g.key) {
+            if self.asked_px.get(&g.key) != Some(&size) && !self.waiting.contains(&g.key) {
+                self.asked_px.insert(g.key.clone(), size);
                 self.waiting.push(g.key.clone());
                 let window = g.windows.first().map(|h| h.0 as isize);
                 let _ = self.loader.send(loader::Job::App { key: g.key.clone(), window, size });
@@ -293,6 +311,7 @@ impl App {
         }
         self.icons.retain(|k, _| groups.iter().any(|g| g.key == *k));
         self.names.retain(|k, _| groups.iter().any(|g| g.key == *k));
+        self.asked_px.retain(|k, _| groups.iter().any(|g| g.key == *k));
         self.groups = groups;
         self.redraw();
     }
@@ -447,6 +466,7 @@ impl App {
         }
         f.fade(&mut self.glide[2], front.is_some(), anim::NORMAL);
         f.fade(&mut self.song_shown, true, anim::NORMAL * 1.5);
+        f.fade(&mut self.out, !self.away, anim::NORMAL);
     }
 
     /// Returns true if something is still moving.
@@ -465,6 +485,8 @@ impl App {
         let t = self.moving_theme();
         let (pad, gap) = (self.px(8), self.px(4));
         let btn = h - gap * 2;
+        let art = self.px(ART).min(btn - self.px(4));
+        let two_lines = btn >= self.px(34);
         let radius = self.px(10) as f32;
         c.glass(&t, None);
         self.layout.clear();
@@ -533,7 +555,7 @@ impl App {
         let words = self.track.as_ref().map(|t| c.text_width(self.text, &t.title).max(c.text_width(self.small, &t.artist)));
         // Leave more room for apps on small screens.
         let most = self.px(if w < self.px(1200) { 90 } else { 160 });
-        let song = words.map_or(btn, |words| gap + self.px(ART) + pad + words.min(most) + pad + self.px(30) * 3);
+        let song = words.map_or(btn, |words| (btn - art) / 2 + art + pad + words.min(most) + pad + self.px(30) * 3);
         let mut music = self.settings.music;
         let (tray_end, mut tray_slot, mut tray_w) = (right, arrow, 0);
         if count_icons > 0 {
@@ -634,7 +656,9 @@ impl App {
             };
             match hit {
                 Hit::Start => {
-                    let (dot, step) = (self.px(4), self.px(7));
+                    // The dots keep up with the size of the icons.
+                    let scaled = |v: i32| ((self.px(v * self.settings.icon) + 12) / 24).max(1);
+                    let (dot, step) = (scaled(4), scaled(7));
                     let (x0, y0) = (r.left + (rw - step * 2 - dot) / 2, r.top + (rh - step * 2 - dot) / 2);
                     for i in 0..9 {
                         // Brighter versions of the theme's colours, corner to corner.
@@ -649,7 +673,17 @@ impl App {
                         c.round(r, radius, 0xE8912D, 0.45);
                     }
                     if let Some(Some(icon)) = self.icons.get(&g.key) {
-                        c.icon_at(icon, rect(r.left, r.top - self.px(1), rw, rh), size);
+                        // Until it is loaded again after a change of size.
+                        let fit = self.px(self.settings.icon) as f32 / icon.w.max(icon.h).max(1) as f32;
+                        let fit = if (fit - 1.0).abs() < 0.03 { 1.0 } else { fit };
+                        c.icon_at(icon, rect(r.left, r.top - self.px(1), rw, rh), size * fit);
+                    } else if self.icons.contains_key(&g.key) {
+                        // It has no picture, or was removed from this PC.
+                        let s = self.px(self.settings.icon);
+                        let spot = rect(r.left + (rw - s) / 2, r.top + (rh - s) / 2 - self.px(1), s, s);
+                        c.fade(spot, s as f32 / 4.0, (t.wash[0], t.wash[2]), 0.8);
+                        let initial: String = g.name.chars().take(1).flat_map(char::to_uppercase).collect();
+                        c.text(self.text, &initial, spot, 0xFFFFFF, DT_CENTER);
                     }
                     // Small dot = open, wide = in front, two = several windows.
                     if !g.windows.is_empty() {
@@ -694,11 +728,10 @@ impl App {
                 Hit::Next => button(0xE893, self.glyph),
                 Hit::Song => {
                     c.opacity = shown * self.song_shown.at;
-                    let art = self.px(ART);
                     let spot = rect(r.left + (rh - art) / 2, r.top + (rh - art) / 2, art, art);
                     let cover = self.track.as_ref().and_then(|t| t.art.as_ref());
                     if let Some(i) = cover.or(self.spotify.as_ref().map(|s| &s.1)) {
-                        c.icon_at(i, spot, size);
+                        c.icon_at(i, spot, size * art as f32 / self.px(ART) as f32);
                     } else {
                         c.fade(spot, self.px(7) as f32, (0x1ED76A, 0x149C4C), 1.0);
                         c.text(self.glyph, "\u{EC4F}", spot, 0xFFFFFF, DT_CENTER);
@@ -706,11 +739,11 @@ impl App {
                     if let Some(track) = &self.track {
                         let x = spot.right + pad;
                         let room = r.right - gap - x;
-                        if track.artist.is_empty() {
+                        if track.artist.is_empty() || !two_lines {
                             c.text(self.text, &track.title, rect(x, r.top, room, rh), t.fg, DT_LEFT);
                         } else {
-                            c.text(self.text, &track.title, rect(x, r.top + self.px(1), room, self.px(18)), t.fg, DT_LEFT);
-                            c.text(self.small, &track.artist, rect(x, r.top + self.px(17), room, self.px(16)), t.dim, DT_LEFT);
+                            c.text(self.text, &track.title, rect(x, r.top + (rh - self.px(36)) / 2 + self.px(1), room, self.px(18)), t.fg, DT_LEFT);
+                            c.text(self.small, &track.artist, rect(x, r.top + (rh - self.px(36)) / 2 + self.px(17), room, self.px(16)), t.dim, DT_LEFT);
                         }
                     }
                 }
@@ -742,15 +775,12 @@ impl App {
         c.opacity = 1.0;
         c.shift = (0.0, 0.0);
         if alone {
-            let mut o = POINT::default();
-            unsafe {
-                let _ = ClientToScreen(self.hwnd, &mut o);
-            }
+            let o = bar_place();
             if let Ok(mut places) = tray::PLACES.lock() {
                 places.clear();
                 for (hit, r) in &self.layout {
                     if let Hit::Icon(i) = hit {
-                        places.push((self.tray[*i].key, rect(r.left + o.x, r.top + o.y, r.right - r.left, r.bottom - r.top)));
+                        places.push((self.tray[*i].key, rect(r.left + o.left, r.top + o.top, r.right - r.left, r.bottom - r.top)));
                     }
                 }
             }
@@ -1129,28 +1159,258 @@ fn appbar(hwnd: HWND) -> APPBARDATA {
     APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: hwnd, uCallbackMessage: WM_APPBAR, ..Default::default() }
 }
 
-/// Reserve a strip of the screen so maximised windows don't cover the bar.
+pub fn bar_place() -> RECT {
+    PLACE.get()
+}
+
+pub fn is_bar(hwnd: HWND) -> bool {
+    BAR.get() == hwnd
+}
+
+/// Take a place along the edge, and unless the bar hides itself, reserve it so
+/// maximised windows don't cover the bar.
 fn dock(hwnd: HWND) {
-    let Some((h, top, m)) = with(|a| (a.px(BAR_HEIGHT + MARGIN * 2), a.settings.top, a.px(MARGIN))) else { return };
+    let Some((h, top, m, hides)) = with(|a| (a.px(a.settings.height + MARGIN * 2), a.settings.top, a.px(MARGIN), a.settings.auto_hide)) else { return };
     unsafe {
         let mut d = appbar(hwnd);
+        if hides && RESERVED.replace(false) {
+            // The only way to give a reserved strip back.
+            SHAppBarMessage(ABM_REMOVE, &mut d);
+            SHAppBarMessage(ABM_NEW, &mut d);
+        }
         d.uEdge = if top { ABE_TOP } else { ABE_BOTTOM };
         d.rc = rect(0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         let fit = |rc: &mut RECT| if top { rc.bottom = rc.top + h } else { rc.top = rc.bottom - h };
         fit(&mut d.rc);
         SHAppBarMessage(ABM_QUERYPOS, &mut d);
         fit(&mut d.rc);
-        SHAppBarMessage(ABM_SETPOS, &mut d);
+        if !hides {
+            SHAppBarMessage(ABM_SETPOS, &mut d);
+            RESERVED.set(true);
+        }
         let r = d.rc;
-        let _ = SetWindowPos(hwnd, None, r.left + m, r.top + m, r.right - r.left - m * 2, r.bottom - r.top - m * 2, SWP_NOACTIVATE | SWP_NOZORDER);
-        tray::place(rect(r.left + m, r.top + m, r.right - r.left - m * 2, r.bottom - r.top - m * 2));
+        put(hwnd, rect(r.left + m, r.top + m, r.right - r.left - m * 2, r.bottom - r.top - m * 2));
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
+    watch_edge();
+}
+
+/// Give the bar its place, or as far from it as it has slid.
+fn put(hwnd: HWND, r: RECT) {
+    PLACE.set(r);
+    let by = with(|a| a.slid()).unwrap_or(0);
+    unsafe {
+        let _ = SetWindowPos(hwnd, None, r.left, r.top + by, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_NOZORDER);
+    }
+    tray::place(r);
+}
+
+// ---------- hiding while the mouse is elsewhere ----------
+
+impl App {
+    /// How far the bar is from its place right now.
+    fn slid(&self) -> i32 {
+        let (r, m) = (bar_place(), self.px(MARGIN));
+        let by = ((1.0 - self.out.at) * (r.bottom - r.top + m) as f32).round() as i32;
+        if self.settings.top { -by } else { by }
+    }
+}
+
+/// After a frame: move the bar along. False once it is out of sight.
+fn slide(hwnd: HWND) -> bool {
+    let Some((by, gone)) = with(|a| {
+        let (r, by) = (bar_place(), a.slid());
+        let gone = a.away && by.abs() >= r.bottom - r.top + a.px(MARGIN);
+        if gone {
+            a.out = Spring::new(0.0);
+            a.frames.moving = false;
+        }
+        (by, gone)
+    }) else {
+        return true;
+    };
+    unsafe {
+        let (r, mut now) = (bar_place(), RECT::default());
+        let _ = GetWindowRect(hwnd, &mut now);
+        if now.top != r.top + by {
+            let _ = SetWindowPos(hwnd, None, r.left, r.top + by, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
+        }
+        if gone {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+    if gone {
+        watch_edge();
+    }
+    !gone
+}
+
+/// Bring the bar back if it is hidden.
+pub fn reveal() {
+    let hwnd = BAR.get();
+    let Some(Some(edge)) = with(|a| std::mem::take(&mut a.away).then_some(a.edge)) else { return };
+    unsafe {
+        let _ = ShowWindow(edge, SW_HIDE);
+        if !IsWindowVisible(hwnd).as_bool() {
+            with(|a| a.out = Spring::new(0.06)); // a sliver, or it would never be drawn
+            let (r, by) = (bar_place(), with(|a| a.slid()).unwrap_or(0));
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), r.left, r.top + by, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+        let _ = InvalidateRect(Some(hwnd), None, false);
+        SetTimer(Some(hwnd), TIMER_AWAY, 150, None);
+    }
+}
+
+/// Runs while a bar that hides is visible: leave when it isn't needed.
+fn leave_soon(hwnd: HWND) {
+    thread_local!(static IDLE: Cell<u32> = const { Cell::new(0) });
+    let Some((hides, m, dragging)) = with(|a| (a.settings.auto_hide, a.px(MARGIN), a.drag.is_some())) else { return };
+    if !hides {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_AWAY);
+        }
+        return;
+    }
+    let (r, mut p) = (bar_place(), POINT::default());
+    unsafe {
+        let _ = GetCursorPos(&mut p);
+    }
+    let near = inside(&RECT { left: r.left - m, top: r.top - m, right: r.right + m, bottom: r.bottom + m }, p.x, p.y);
+    if near || dragging || start::is_open() || panel::showing().is_some() || menu::is_open() {
+        IDLE.set(0);
+    } else if IDLE.replace(IDLE.get() + 1) >= 2 {
+        IDLE.set(0);
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_AWAY);
+        }
+        with(|a| {
+            a.away = true;
+            a.redraw();
+        });
+    }
+}
+
+/// Does a game or video fill the whole screen? Maximised windows don't count.
+fn covers_screen(h: HWND) -> bool {
+    if h.is_invalid() || is_bar(h) || matches!(apps::class(h).as_str(), "Progman" | "WorkerW" | "#32769") {
+        return false;
+    }
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(h, &mut r);
+        !IsZoomed(h).as_bool() && r.left <= 0 && r.top <= 0 && r.right >= GetSystemMetrics(SM_CXSCREEN) && r.bottom >= GetSystemMetrics(SM_CYSCREEN)
+    }
+}
+
+/// The line along the edge is only there while the bar is hidden, and never in
+/// front of a game.
+fn watch_edge() {
+    let Some((edge, wanted, top, m, thin)) = with(|a| (a.edge, a.settings.auto_hide && a.away && a.out.at == 0.0, a.settings.top, a.px(MARGIN), a.px(2))) else { return };
+    unsafe {
+        if wanted && !covers_screen(GetForegroundWindow()) {
+            let r = bar_place();
+            let y = if top { r.top - m } else { r.bottom + m - thin };
+            let _ = SetWindowPos(edge, Some(HWND_TOPMOST), r.left - m, y, r.right - r.left + m * 2, thin, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        } else {
+            let _ = ShowWindow(edge, SW_HIDE);
+        }
+    }
+}
+
+fn make_edge(inst: HINSTANCE) -> windows::core::Result<HWND> {
+    unsafe extern "system" fn edge(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        match msg {
+            WM_MOUSEMOVE | WM_LBUTTONDOWN => {
+                if covers_screen(GetForegroundWindow()) {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                } else {
+                    reveal();
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+    unsafe {
+        let class = w!("LightBarEdge");
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(edge), hInstance: inst, hCursor: LoadCursorW(None, IDC_ARROW)?, lpszClassName: class, ..Default::default() });
+        let ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED;
+        let hwnd = CreateWindowExW(ex, class, None, WS_POPUP, 0, 0, 10, 2, None, None, Some(inst), None)?;
+        SetLayeredWindowAttributes(hwnd, COLORREF(0), 1, LWA_ALPHA)?; // can't be seen, still feels the mouse
+        Ok(hwnd)
+    }
+}
+
+// ---------- settings the menu can change ----------
+
+pub fn settings() -> Option<Settings> {
+    with(|a| a.settings.clone())
+}
+
+/// The pinned apps in the order they have on the bar, with their names.
+pub fn pins() -> Vec<(Key, String)> {
+    with(|a| a.groups.iter().filter(|g| g.pinned).map(|g| (g.key.clone(), g.name.clone())).collect()).unwrap_or_default()
+}
+
+/// Add an app to the bar, or take it off.
+pub fn set_pinned(pin: &apps::Pin, on: bool) {
+    with(|a| {
+        a.settings.pins.retain(|p| on || !pin.covers(p));
+        if on && !a.settings.pins.iter().any(|p| pin.covers(p)) {
+            a.settings.pins.push(pin.key.clone());
+        }
+        a.pinned = a.settings.pins.iter().map(|p| apps::as_pin(p)).collect();
+        a.settings.save();
+        a.refresh();
+    });
+}
+
+/// New sizes for the icons and the bar. While the slider is still held
+/// (`done` is false) other windows aren't moved around for it.
+pub fn set_sizes(icon: Option<i32>, height: Option<i32>, done: bool) {
+    let hwnd = BAR.get();
+    let Some((h, top)) = with(|a| {
+        let s = &mut a.settings;
+        if let Some(v) = icon {
+            s.icon = v;
+            s.height = s.height.max(v + apps::ROOM);
+        }
+        if let Some(v) = height {
+            s.height = v;
+            s.icon = s.icon.min(v - apps::ROOM);
+        }
+        let now = (s.height, s.top);
+        a.redraw();
+        (a.px(now.0), now.1)
+    }) else {
+        return;
+    };
+    let mut r = bar_place();
+    if r.bottom - r.top != h {
+        if top { r.bottom = r.top + h } else { r.top = r.bottom - h }
+        put(hwnd, r);
+    }
+    if done {
+        with(|a| {
+            a.settings.save();
+            a.refresh();
+        });
+        dock(hwnd);
+    }
+}
+
+pub fn set_tile(v: i32) {
+    with(|a| {
+        a.settings.tile = v;
+        a.settings.save();
+    });
 }
 
 fn register(hwnd: HWND) {
     unsafe {
         SHAppBarMessage(ABM_NEW, &mut appbar(hwnd));
+        RESERVED.set(false);
         // The Windows taskbar takes a moment to give up its space.
         SetTimer(Some(hwnd), TIMER_DOCK, 1500, None);
     }
@@ -1378,22 +1638,14 @@ fn right_click(hwnd: HWND, hit: Hit) {
             items.push((0, String::new()));
         }
         items.push((1, if windows.is_empty() { format!("Open {name}") } else { "New window".into() }));
-        items.push((2, if pinned { "Unpin" } else { "Pin" }.into()));
+        items.push((2, if pinned { "Remove from taskbar" } else { "Keep on taskbar" }.into()));
         if !windows.is_empty() {
             items.push((3, if windows.len() > 1 { "Close all windows" } else { "Close window" }.into()));
         }
         match menu::run(hwnd, &items) {
             1 => apps::launch(&key),
             2 => {
-                with(|a| {
-                    if pinned {
-                        a.settings.pins.retain(|p| !apps::same(p, &key));
-                    } else {
-                        a.settings.pins.push(key);
-                    }
-                    a.settings.save();
-                });
-                refresh_soon(hwnd);
+                set_pinned(&apps::as_pin(&key), !pinned);
             }
             3 => {
                 for h in windows {
@@ -1411,17 +1663,12 @@ fn right_click(hwnd: HWND, hit: Hit) {
         }
         return;
     }
-    let Some((top, glass, weather, stats, dpi, music, palette)) = with(|a| {
-        let s = &a.settings;
-        (s.top, s.glass, s.weather, s.stats, a.dpi, s.music, s.palette as usize % theme::PALETTES.len())
-    })
-    else {
-        return;
-    };
+    let Some(s) = settings() else { return };
+    let glass = theme::STYLE.load(Ordering::Relaxed);
+    let palette = s.palette as usize % theme::PALETTES.len();
     let blurred = if theme::windows_blur_on() { "Blurred glass" } else { "Blurred glass (needs Windows transparency on)" };
     let sub = |name: &str| (0, format!("{SUB}{name}"));
     let end = || (0, END.to_string());
-    let (previews, clips, levels) = with(|a| (a.settings.previews, a.settings.clipboard, a.settings.levels)).unwrap_or_default();
     let mut items = vec![];
     if let Some(v) = update::waiting() {
         items.extend([(36, format!("Update to LightBar {v}")), (0, String::new())]);
@@ -1433,25 +1680,35 @@ fn right_click(hwnd: HWND, hit: Hit) {
     items.extend([
         end(),
         sub("Show"),
-        (4, tick(weather, "Weather")),
-        (6, tick(stats, "CPU and RAM")),
-        (7, tick(music, "Music")),
-        (32, tick(previews, "Window previews")),
-        (35, tick(levels, "Volume and brightness popup")),
+        (4, tick(s.weather, "Weather")),
+        (6, tick(s.stats, "CPU and RAM")),
+        (7, tick(s.music, "Music")),
+        (32, tick(s.previews, "Window previews")),
+        (35, tick(s.levels, "Volume and brightness popup")),
         end(),
-        (8, tick(anim::ON.load(Ordering::Relaxed), "Animations")),
-        (33, tick(clips, "Clipboard history")),
-        (34, tick(winkey::ON.load(Ordering::Relaxed), "Windows key opens LightBar's menu")),
-        (5, "Change weather city...".into()),
         (0, String::new()),
-        (1, if top { "Move bar to bottom" } else { "Move bar to top" }.to_string()),
-        (30, tick(taskbar::is_hidden(), "Replace the Windows taskbar")),
-        (9, tick(install::starts_with_windows(), "Start with Windows")),
+        (42, "Add apps to the taskbar...".into()),
+        (40, tick(s.auto_hide, "Hide when not in use")),
+        (1, if s.top { "Move bar to bottom" } else { "Move bar to top" }.to_string()),
+        (0, String::new()),
+        (41, "Settings...".into()),
+        (2, "Task Manager".into()),
+        (3, "Exit LightBar".into()),
     ]);
-    if update::DOWNLOADED {
-        items.push((37, tick(update::ON.load(Ordering::Relaxed), "Check for updates")));
+    match menu::run(hwnd, &items) {
+        0 => {}
+        41 => start::open_settings(false),
+        42 => start::open_settings(true),
+        id => command(id),
     }
-    items.extend([(2, "Task Manager".into()), (3, "Exit LightBar".into())]);
+}
+
+/// Everything that can be switched, from the bar's own menu or from the
+/// settings page.
+pub fn command(id: usize) {
+    let hwnd = BAR.get();
+    let Some((s, dpi)) = with(|a| (a.settings.clone(), a.dpi)) else { return };
+    let Settings { top, weather, stats, music, previews, levels, clipboard: clips, .. } = s;
     let change = |f: &dyn Fn(&mut App)| {
         with(|a| {
             f(a);
@@ -1459,7 +1716,7 @@ fn right_click(hwnd: HWND, hit: Hit) {
             a.redraw();
         });
     };
-    match menu::run(hwnd, &items) {
+    match id {
         1 => {
             change(&|a| a.settings.top = !top);
             dock(hwnd);
@@ -1484,6 +1741,14 @@ fn right_click(hwnd: HWND, hit: Hit) {
         }),
         32 => change(&|a| a.settings.previews = !previews),
         36 => update_now(),
+        40 => {
+            change(&|a| a.settings.auto_hide = !s.auto_hide);
+            dock(hwnd);
+            reveal();
+            unsafe {
+                SetTimer(Some(hwnd), TIMER_AWAY, 150, None);
+            }
+        }
         37 => {
             let on = !update::ON.load(Ordering::Relaxed);
             update::ON.store(on, Ordering::Relaxed);
@@ -1592,7 +1857,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let dc = BeginPaint(hwnd, &mut ps);
             let moving = with(|a| a.paint(dc));
             let _ = EndPaint(hwnd, &ps);
-            if moving == Some(true) {
+            if slide(hwnd) && moving == Some(true) {
                 anim::next_frame(hwnd);
             }
         }
@@ -1605,6 +1870,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 dwHoverTime: 0,
             };
             let _ = TrackMouseEvent(&mut t);
+            if with(|a| a.away) == Some(true) {
+                reveal(); // it was just leaving
+            }
             let dragging = with(|a| {
                 let far = a.px(6);
                 let d = a.drag.as_mut()?;
@@ -1721,11 +1989,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER if wp.0 == TIMER_CLOCK => {
             taskbar::keep_hidden();
             start_clock(hwnd);
+            watch_edge();
             with(|a| {
                 a.battery = battery();
                 a.redraw();
             });
         }
+        WM_TIMER if wp.0 == TIMER_AWAY => leave_soon(hwnd),
         WM_TIMER if wp.0 == TIMER_DOCK => {
             let _ = KillTimer(Some(hwnd), TIMER_DOCK);
             dock(hwnd);
@@ -1858,10 +2128,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER if wp.0 == TIMER_STATS => {
             taskbar::keep_hidden();
             taskbar::check_front();
+            watch_edge();
             drop_dead_icons();
             let tip = with(|a| {
                 // Nobody can see the bar during a full-screen game, so rest.
-                if a.fullscreen || !a.stats.update() {
+                if a.fullscreen || a.away || !a.stats.update() {
                     return None;
                 }
                 a.redraw();
@@ -1934,6 +2205,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 a.dpi = (wp.0 & 0xffff) as i32;
                 a.make_fonts();
                 a.icons.clear();
+                a.asked_px.clear();
                 a.find_spotify();
                 let _ = a.player.send(Cmd::ArtSize(a.px(ART), a.px(panel::COVER)));
             });
@@ -1949,6 +2221,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 // Get out of the way of games and full-screen video.
                 let after = if lp.0 != 0 && !start::is_open() { HWND_BOTTOM } else { HWND_TOPMOST };
                 let _ = SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                watch_edge();
             }
             _ => {}
         },
@@ -1977,6 +2250,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         }
                         a.redraw(); // start gliding right away
                     });
+                    watch_edge();
                     refresh_later(hwnd);
                 }
                 HSHELL_FLASH => {
@@ -2117,6 +2391,11 @@ fn main() -> windows::core::Result<()> {
             timers: timers::load(),
             no_preview: None,
             paste_to: HWND::default(),
+            pinned: vec![],
+            asked_px: HashMap::new(),
+            away: false,
+            out: Spring::new(1.0),
+            edge: HWND::default(),
         };
         theme::STYLE.store(app.settings.glass, Ordering::Relaxed);
         theme::PALETTE.store(app.settings.palette, Ordering::Relaxed);
@@ -2127,12 +2406,15 @@ fn main() -> windows::core::Result<()> {
         app.player = media::start(hwnd, WM_MEDIA, (app.px(ART), app.px(panel::COVER)));
         app.find_spotify();
         app.volume = app.audio.as_ref().and_then(|s| s.get());
+        app.pinned = app.settings.pins.iter().map(|p| apps::as_pin(p)).collect();
         app.refresh();
+        BAR.set(hwnd);
+        app.edge = make_edge(inst)?;
         APP.with(|a| *a.borrow_mut() = Some(app));
 
         start::create(hwnd, inst)?;
-        panel::create(hwnd, inst)?;
-        osd::create(hwnd, inst)?;
+        panel::create(inst)?;
+        osd::create(inst)?;
         quick::start(hwnd, WM_QUICK, WM_BRIGHTNESS);
         with(|a| {
             clipboard::ON.store(a.settings.clipboard, Ordering::Relaxed);
@@ -2156,6 +2438,9 @@ fn main() -> windows::core::Result<()> {
         start_stats(hwnd);
         update_weather(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        if with(|a| a.settings.auto_hide) == Some(true) {
+            SetTimer(Some(hwnd), TIMER_AWAY, 150, None);
+        }
         install::add_shortcuts();
         install::register();
         install::watch_for_updates();

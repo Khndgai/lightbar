@@ -20,7 +20,7 @@ use windows::{
 
 use crate::{
     anim::{self, Frames, Spring},
-    apps::{self, Icon, Key},
+    apps::{self, Icon, Key, Pin},
     canvas::{inside, make_font, rect, Backdrop, Canvas},
     categories::{self, Category, Entry},
     clipboard,
@@ -32,6 +32,9 @@ use crate::{
 
 #[path = "start_page.rs"]
 mod page;
+#[path = "start_settings.rs"]
+mod prefs;
+pub use prefs::open as open_settings;
 pub use page::update_song;
 use page::{Page, Spot};
 
@@ -43,6 +46,7 @@ const SIDEBAR: i32 = 190;
 const COLUMNS: i32 = 5;
 const CLIPS: (u32, u32) = (0x2FC6D6, 0x1B86C4);
 const ALL_APPS: (u32, u32) = (0x8A94A6, 0x5E6778);
+const SETTINGS: (u32, u32) = (0x9A7BFF, 0x6A5AE0);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -136,6 +140,9 @@ struct Menu {
     waiting: HashSet<(Key, i32)>,
     drag: Option<Drag>,
     before: HWND, // the window that was in front when the menu opened
+    set: apps::Settings,
+    sheet: prefs::Sheet,
+    wanted: RefCell<Vec<(Key, i32)>>, // icons a page needs
 }
 
 thread_local!(static MENU: RefCell<Option<Menu>> = const { RefCell::new(None) });
@@ -158,6 +165,10 @@ fn symbol(key: &str) -> Option<&'static str> {
         Some("\u{E77F}")
     } else if key.starts_with("note:") {
         Some("\u{E70B}")
+    } else if key == "back:" {
+        Some("\u{E72B}")
+    } else if key == "pick:" {
+        Some("\u{E8E5}")
     } else {
         key.starts_with("timer:").then_some("\u{E916}")
     }
@@ -208,6 +219,8 @@ impl Menu {
             out.push((Side::View(i), rect(x, y, w, h)));
             y += h + self.px(4);
         }
+        let low = self.size().1 - self.px(50) - h - self.px(4);
+        out.push((Side::View(self.settings_view()), rect(x, low.max(y), w, h)));
         if self.cats().len() < categories::MOST {
             out.push((Side::New, rect(x, y, w, h)));
         }
@@ -290,7 +303,10 @@ impl Menu {
     }
 
     fn show_view(&mut self, view: usize) {
-        self.view = view.min(self.cats().len() + 1);
+        self.view = view.min(self.settings_view() + 1);
+        if self.view >= self.settings_view() {
+            self.sheet.pins = crate::pins();
+        }
         self.prompt = None;
         self.query.clear();
         self.scroll = 0;
@@ -317,7 +333,7 @@ impl Menu {
 
     fn add_tiles(&mut self, keys: &[Key], y: &mut i32, with_add: bool) {
         let (x0, inner) = self.columns();
-        let (cw, ch) = (inner / COLUMNS, self.px(106));
+        let (cw, ch) = (inner / COLUMNS, self.px(66 + self.set.tile));
         let mut n = 0;
         let place = |n: i32, y: i32| rect(x0 + n % COLUMNS * cw, y + n / COLUMNS * ch, cw, ch);
         for key in keys {
@@ -356,6 +372,10 @@ impl Menu {
         if self.on_home() {
             self.arrange_home();
             y = self.content - self.px(8);
+        } else if self.on_settings() {
+            self.arrange_settings(&mut y);
+        } else if self.on_adding() {
+            self.arrange_adding(&q, &mut y);
         } else if self.prompt.is_some() {
             // Nothing to list while a name is being typed.
         } else if self.on_clips() {
@@ -461,7 +481,7 @@ impl Menu {
     }
 
     fn icon_size(&self, kind: Kind) -> i32 {
-        self.px(if kind == Kind::Line { 24 } else { 40 })
+        self.px(if kind == Kind::Line { 24 } else { self.set.tile })
     }
 
     /// Move everything one frame along.
@@ -473,7 +493,7 @@ impl Menu {
         let spot = self.spot_at(self.mouse.0, self.mouse.1).filter(|_| self.selected.is_none());
         let card = self.selected.and_then(|i| self.rows.get(i)).map(|r| self.card(r));
         let (open, scroll) = (self.open, self.scroll as f32);
-        let tab = sides.iter().find(|s| s.0 == Side::View(self.view)).map(|s| s.1.top as f32);
+        let tab = sides.iter().find(|s| s.0 == Side::View(self.view.min(self.settings_view()))).map(|s| s.1.top as f32);
         let m = &mut self.motion;
         let f = &mut m.frames;
         f.begin();
@@ -527,6 +547,9 @@ impl Menu {
         }
         m.lift.retain(|k, v| v.at > 0.0 || chosen.as_ref() == Some(k));
         self.advance_page(spot);
+        if self.on_settings() {
+            self.advance_settings();
+        }
     }
 
     fn card(&self, row: &Row) -> RECT {
@@ -562,7 +585,7 @@ impl Menu {
         c.shift = (0.0, rise);
         let searching = self.searching();
         let typing = searching || (self.prompt.is_none() && !self.query.is_empty());
-        let tint = self.cats().get(self.view).map_or(if self.on_clips() { CLIPS } else { ALL_APPS }, |c| c.look().1);
+        let tint = self.cats().get(self.view).map_or(if self.on_clips() { CLIPS } else if self.view >= self.settings_view() { SETTINGS } else { ALL_APPS }, |c| c.look().1);
         let y = self.motion.tab.at;
         let tab = [self.px(12) as f32, y, self.px(SIDEBAR - 12) as f32, y + self.px(38) as f32];
         c.fade_at(tab, radius, tint, 0.45 * self.motion.tab_on.at);
@@ -574,6 +597,7 @@ impl Menu {
                         let (g, colors) = cat.look();
                         (g, colors, cat.name.clone())
                     }
+                    None if i == self.settings_view() => ("\u{E713}", SETTINGS, "Settings".to_string()),
                     None if i > self.cats().len() => ("\u{E77F}", CLIPS, "Clipboard".to_string()),
                     None => ("\u{E71D}", ALL_APPS, "All apps".to_string()),
                 },
@@ -623,6 +647,7 @@ impl Menu {
         if !typing {
             let hint = match self.prompt {
                 None if self.on_clips() => "Search what you copied",
+                None if self.on_adding() => "Search your apps",
                 None | Some(Prompt::Note(_)) => "Search, or type \"timer 10m\"",
                 Some(Prompt::City) => "City for the weather",
                 Some(Prompt::Name) => "Your name",
@@ -645,7 +670,9 @@ impl Menu {
             Some(Prompt::Name) => "Change name".into(),
             _ if self.on_home() => String::new(), // it has a greeting instead
             Some(Prompt::Note(_)) => String::new(),
+            None if self.on_adding() => "Add to the taskbar".into(),
             None if searching => "Results".into(),
+            None if self.on_settings() => "Settings".into(),
             None => self.cats().get(self.view).map_or(if self.on_clips() { "Clipboard" } else { "All apps" }.into(), |c| c.name.clone()),
         };
         c.opacity = shown * page;
@@ -661,6 +688,8 @@ impl Menu {
         c.shift = (0.0, shift);
         if self.on_home() {
             self.paint_page(&mut c);
+        } else if self.on_settings() {
+            self.paint_settings(&mut c);
         }
         let up = self.px(3) as f32;
         let raised = self.selected.and_then(|i| self.motion.lift.get(&self.rows.get(i)?.key)).map_or(0.0, |v| v.at * up);
@@ -669,7 +698,7 @@ impl Menu {
         for (label, x, y) in &self.headings {
             c.text(bold, label, rect(x0 + x + self.px(8), *y, inner - x, self.px(28)), t.fg, DT_LEFT);
         }
-        if self.rows.is_empty() {
+        if self.rows.is_empty() && !self.on_settings() {
             let label = if self.prompt.is_some() {
                 "Type it above, then press Enter"
             } else if self.on_clips() && self.query.is_empty() {
@@ -681,7 +710,7 @@ impl Menu {
             };
             c.text(text, label, rect(x0, self.px(60), inner, self.px(30)), t.dim, DT_CENTER);
         }
-        let mut missing: Vec<(Key, i32)> = Vec::new();
+        let mut missing: Vec<(Key, i32)> = self.wanted.take();
         let held = self.drag.as_ref().filter(|d| d.moving).map(|d| &d.key);
         let is_held = |r: &&Row| r.kind == Kind::Tile && Some(&r.key) == held;
         for row in self.rows.iter().filter(|r| !is_held(r)).chain(self.rows.iter().filter(is_held)) {
@@ -713,7 +742,7 @@ impl Menu {
             if let (Kind::Tile, Some(Some(rgb))) = (row.kind, self.colors.get(&row.key)) {
                 // A pool of the icon's own colour behind it.
                 let middle = ((spot.left + spot.right) as f32 / 2.0, (spot.top + spot.bottom) as f32 / 2.0);
-                c.glow(middle, self.px(46) as f32, *rgb, 0.30 + 0.28 * lift);
+                c.glow(middle, self.px(self.set.tile + 6) as f32, *rgb, 0.30 + 0.28 * lift);
             }
             if row.kind == Kind::Add {
                 c.text(glyph, "\u{E710}", spot, t.dim, DT_CENTER);
@@ -765,11 +794,11 @@ impl Menu {
 }
 
 /// Every app Windows would list, found on a separate thread.
-fn scan(hwnd: HWND, targets: bool) {
+fn scan(hwnd: HWND, targets: bool, known: HashMap<Key, Pin>) {
     let target = hwnd.0 as isize;
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let list = Box::into_raw(Box::new(installed(targets).unwrap_or_default()));
+        let list = Box::into_raw(Box::new(installed(targets, known).unwrap_or_default()));
         if PostMessageW(Some(HWND(target as _)), WM_APPS_READY, WPARAM(0), LPARAM(list as isize)).is_err() {
             drop(Box::from_raw(list));
         }
@@ -778,7 +807,7 @@ fn scan(hwnd: HWND, targets: bool) {
 }
 
 /// `targets` also looks up what each shortcut runs, to help sort them.
-fn installed(targets: bool) -> windows::core::Result<Vec<Entry>> {
+fn installed(targets: bool, mut known: HashMap<Key, Pin>) -> windows::core::Result<Vec<Entry>> {
     unsafe {
         let folder: IShellItem = SHCreateItemFromParsingName(w!("shell:AppsFolder"), None)?;
         let items: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems)?;
@@ -798,7 +827,9 @@ fn installed(targets: bool) -> windows::core::Result<Vec<Entry>> {
             if let (Some(name), Some(id)) = (read(SIGDN_NORMALDISPLAY), read(SIGDN_PARENTRELATIVEPARSING)) {
                 if !name.to_lowercase().starts_with("uninstall") {
                     let target = if targets { apps::shortcut_target(&item) } else { String::new() };
-                    out.push(Entry { key: format!("app:{id}"), name, target });
+                    let key = format!("app:{id}");
+                    let pin = known.remove(&key).unwrap_or_else(|| apps::as_pin(&key));
+                    out.push(Entry { key, name, target, pin });
                 }
             }
         }
@@ -877,6 +908,9 @@ pub fn create(bar: HWND, inst: HINSTANCE) -> windows::core::Result<()> {
                 waiting: HashSet::new(),
                 drag: None,
                 before: HWND::default(),
+                set: apps::Settings::load(),
+                sheet: Default::default(),
+                wanted: Default::default(),
             })
         });
     }
@@ -887,13 +921,33 @@ pub fn is_open() -> bool {
     with(|m| m.open).unwrap_or(false)
 }
 
+/// Put the menu next to the bar.
+fn place() {
+    let Some((hwnd, on_top, w, h, gap)) = with(|m| (m.hwnd, m.on_top, m.px(WIDTH), m.px(HEIGHT), m.px(8))) else { return };
+    let b = crate::bar_place();
+    unsafe {
+        let space = if on_top { GetSystemMetrics(SM_CYSCREEN) - b.bottom } else { b.top };
+        let h = h.min(space - gap * 2);
+        let x = (b.left + b.right - w) / 2;
+        let y = if on_top { b.bottom + gap } else { b.top - gap - h };
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
+    }
+    with(|m| m.arrange());
+}
+
 /// Open the menu next to the bar, or close it if it is already open.
 pub fn toggle(bar_dpi: i32, bar_on_top: bool) {
     if is_open() {
         return close();
     }
     let song = crate::song();
-    let Some((hwnd, bar, w, h, gap)) = with(|m| {
+    let set = crate::settings();
+    crate::reveal();
+    let Some((hwnd, bar)) = with(|m| {
+        if let Some(s) = set {
+            m.set = s;
+        }
+        m.sheet.sliding = None;
         if m.dpi != bar_dpi || m.fonts[0].is_invalid() {
             m.dpi = bar_dpi;
             m.canvas = None;
@@ -925,20 +979,15 @@ pub fn toggle(bar_dpi: i32, bar_on_top: bool) {
         // Look again now and then, so newly installed apps show up.
         if m.scanned.is_none_or(|t| t.elapsed().as_secs() > 60) {
             m.scanned = Some(Instant::now());
-            scan(m.hwnd, m.categories.is_none());
+            let known = m.apps.iter().map(|a| (a.key.clone(), a.pin.clone())).collect();
+            scan(m.hwnd, m.categories.is_none(), known);
         }
-        (m.hwnd, m.bar, m.px(WIDTH), m.px(HEIGHT), m.px(8))
+        (m.hwnd, m.bar)
     }) else {
         return;
     };
+    place();
     unsafe {
-        let mut b = RECT::default();
-        let _ = GetWindowRect(bar, &mut b);
-        let space = if bar_on_top { GetSystemMetrics(SM_CYSCREEN) - b.bottom } else { b.top };
-        let h = h.min(space - gap * 2);
-        let x = (b.left + b.right - w) / 2;
-        let y = if bar_on_top { b.bottom + gap } else { b.top - gap - h };
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
         with(|m| {
             m.open = true;
             m.set_song(song);
@@ -1068,6 +1117,7 @@ fn open_selected(hwnd: HWND) {
     let row = with(|m| m.selected.and_then(|i| m.rows.get(i)).map(|r| (r.key.clone(), r.kind))).flatten();
     match row {
         Some((_, Kind::Add)) => add_file(hwnd),
+        Some((key, _)) if with(|m| m.on_adding()) == Some(true) => prefs::choose(hwnd, &key),
         Some((key, _)) if key.starts_with("clip:") => use_clip(hwnd, &key, true),
         Some((key, _)) if key.starts_with("note:") => {
             page::add_note(&key[5..]);
@@ -1156,13 +1206,14 @@ fn item_menu(hwnd: HWND) {
     if key.starts_with("clip:") {
         return clip_menu(hwnd, &key);
     }
-    if key.starts_with("timer:") || key.starts_with("note:") {
+    if ["timer:", "note:", "back:", "pick:"].iter().any(|p| key.starts_with(p)) {
         return;
     }
     let mut items = vec![(1, "Open".to_string())];
     if !is_app(&key) {
         items.push((2, "Show in folder".into()));
     }
+    items.push((3, if prefs::is_pinned(&key) { "Remove from taskbar" } else { "Add to taskbar" }.into()));
     items.push((0, String::new()));
     items.extend(cats);
     match menu::run(hwnd, &items) {
@@ -1174,6 +1225,15 @@ fn item_menu(hwnd: HWND) {
         2 => {
             close();
             apps::show_in_folder(&key);
+        }
+        3 => {
+            prefs::switch_pin(&key);
+            with(|m| {
+                if m.on_adding() {
+                    m.sheet.pins = crate::pins();
+                    m.arrange();
+                }
+            });
         }
         id => {
             with(|m| {
@@ -1256,6 +1316,9 @@ fn key_down(hwnd: HWND, key: VIRTUAL_KEY) {
                 had
             });
             if cleared != Some(true) {
+                if with(|m| m.on_adding().then(|| m.show_view(m.settings_view()))).flatten().is_some() {
+                    return;
+                }
                 close();
             }
         }
@@ -1264,8 +1327,9 @@ fn key_down(hwnd: HWND, key: VIRTUAL_KEY) {
             // Tab and Shift+Tab walk through the categories.
             let back = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
             with(|m| {
-                let n = m.sidebar().iter().filter(|s| matches!(s.0, Side::View(_))).count();
-                m.show_view((m.view + if back { n - 1 } else { 1 }) % n);
+                let views: Vec<usize> = m.sidebar().iter().filter_map(|s| if let Side::View(i) = s.0 { Some(i) } else { None }).collect();
+                let (n, at) = (views.len(), views.iter().position(|v| *v == m.view.min(m.settings_view())).unwrap_or(0));
+                m.show_view(views[(at + if back { n - 1 } else { 1 }) % n]);
             });
         }
         VK_DOWN => drop(with(|m| m.move_selection(0, 1))),
@@ -1308,6 +1372,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 m.arrange();
             });
         }
+        WM_MOUSEMOVE if wp.0 & MK_LBUTTON.0 as usize != 0 && prefs::drag(x) => {}
         WM_MOUSEMOVE => {
             with(|m| {
                 // Windows also sends this when nothing moved; don't steal the
@@ -1339,6 +1404,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 m.redraw();
             });
         }
+        WM_LBUTTONDOWN if prefs::grab(x, y) => drop(SetCapture(hwnd)),
         WM_LBUTTONDOWN => {
             let grabbed = with(|m| {
                 let row = m.row_at(x, y).and_then(|i| m.rows.get(i)).filter(|r| r.kind == Kind::Tile && m.can_drag(&r.key));
@@ -1356,11 +1422,29 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 SetCapture(hwnd);
             }
         }
-        WM_CAPTURECHANGED => drop(with(|m| {
-            m.drag = None;
-            m.redraw();
-        })),
+        WM_CAPTURECHANGED => {
+            with(|m| {
+                m.drag = None;
+                m.redraw();
+            });
+            prefs::let_go();
+        }
         WM_LBUTTONUP | WM_RBUTTONUP => {
+            if with(|m| m.sheet.sliding.is_some()) == Some(true) {
+                let _ = ReleaseCapture();
+                return LRESULT(0);
+            }
+            // Dropped on the bar: put it there.
+            let mut p = POINT::default();
+            let _ = GetCursorPos(&mut p);
+            if inside(&crate::bar_place(), p.x, p.y) {
+                if let Some(Some(d)) = with(|m| m.drag.take().filter(|d| d.moving)) {
+                    let _ = ReleaseCapture();
+                    crate::set_pinned(&apps::as_pin(&d.key), true);
+                    with(|m| m.arrange());
+                    return LRESULT(0);
+                }
+            }
             let moved = with(|m| m.drag.take().filter(|d| d.moving).map(|d| m.drop_tile(d)));
             if GetCapture() == hwnd {
                 let _ = ReleaseCapture();

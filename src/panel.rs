@@ -136,7 +136,6 @@ enum Act {
 
 struct Panel {
     hwnd: HWND,
-    bar: HWND,
     dpi: i32,
     on_top: bool,
     theme: Theme,
@@ -739,7 +738,7 @@ impl Panel {
     }
 }
 
-pub fn create(bar: HWND, inst: HINSTANCE) -> windows::core::Result<()> {
+pub fn create(inst: HINSTANCE) -> windows::core::Result<()> {
     unsafe {
         let class = w!("LightBarPanel");
         RegisterClassW(&WNDCLASSW {
@@ -754,7 +753,6 @@ pub fn create(bar: HWND, inst: HINSTANCE) -> windows::core::Result<()> {
         PANEL.with(|p| {
             *p.borrow_mut() = Some(Panel {
                 hwnd,
-                bar,
                 dpi: 0,
                 on_top: false,
                 theme: Theme::read(),
@@ -912,10 +910,9 @@ pub fn update_volume(volume: Option<(u32, bool)>) -> bool {
 
 /// Size and place the window for what is in it.
 fn fit() {
-    let Some((hwnd, bar, (w, h), anchor, on_top, gap)) = with(|p| (p.hwnd, p.bar, p.wanted(), p.anchor, p.on_top, p.px(8))) else { return };
+    let Some((hwnd, (w, h), anchor, on_top, gap)) = with(|p| (p.hwnd, p.wanted(), p.anchor, p.on_top, p.px(8))) else { return };
     unsafe {
-        let mut b = RECT::default();
-        let _ = GetWindowRect(bar, &mut b);
+        let b = crate::bar_place();
         let x = (anchor - w / 2).min(b.right - w).max(b.left);
         let y = if on_top { b.bottom + gap } else { b.top - gap - h };
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
