@@ -19,7 +19,10 @@ It needs 64-bit Windows 11, and no administrator rights.
 
 | Action | Result |
 |---|---|
-| Windows key, Ctrl+Esc, or click the dots | Start menu: type to search, Tab switches category |
+| Windows key, Ctrl+Esc, or click the dots | Start menu, Tab switches category |
+| Type in the menu | Finds apps (`vsc` finds Visual Studio Code), files, Windows settings and the web. Also does sums (`20% of 50`), units (`5 km in miles`), opens addresses and folders, and runs commands (`regedit`, `lock`, `restart`) |
+| Windows key + 1 to 9 | Open or switch to that app on the bar; add Shift for a new window |
+| Windows key + S | Search |
 | Settings, in the menu | Icon sizes, bar height, position, colors, what the bar shows, and everything that can be switched on or off |
 | Hide when not in use (Settings) | The bar slides away; touch the edge of the screen or press the Windows key to bring it back |
 | Settings > Add apps | Choose apps, files or folders for the taskbar |
@@ -33,15 +36,19 @@ It needs 64-bit Windows 11, and no administrator rights.
 | Right-click a category | Rename or delete it |
 | Music | Click the cover to open the player, or use previous / play / next |
 | Click an app | Open, switch to, or minimise it (a list appears if it has several windows) |
-| Middle-click an app | New window |
-| Right-click an app | Keep on or remove from the taskbar, close |
+| Middle-click or Shift-click an app | New window; Ctrl+Shift-click runs it as administrator |
+| Scroll over an app | Go through its windows |
+| Scroll over an empty part of the bar | Volume |
+| Hold a file over an app | Brings the app forward; drop it on the bar to open it with that app, or on an empty part to keep it there |
+| Thin line at the right end | Show the desktop |
+| Right-click an app | Recent files, private window (browsers), run as administrator, show in folder, keep on or remove from the taskbar, close, force quit |
 | Volume | Scroll to change, click for the volume of each app and the output device, middle-click to mute |
 | Click the song | Now playing: large cover, seek, shuffle and repeat; click the cover to open the player |
 | Volume keys | LightBar's own slider (switch it off in Settings) |
 | Click your picture or the banner in the menu | Change picture, banner, name, and what the page shows |
 | Type `note buy milk` in the menu | Add a note; click a note to tick it off |
 | Clock | Calendar, with a button for notifications |
-| Network or battery | Quick settings: Wi-Fi, Bluetooth, night light, volume, brightness |
+| Network or battery | Quick settings: Wi-Fi, Bluetooth, night light, dark mode, microphone, keep awake, screenshot, volume, brightness |
 | Click the weather | Forecast by hour and day |
 | Click CPU / RAM | Task Manager |
 | Click the small arrow | Slide the tray icons out, or away again |
@@ -54,6 +61,10 @@ You need [Rust](https://rustup.rs) 1.83 or newer. Double-click `dev.cmd` once to
 To publish a new version, raise `version` in `Cargo.toml`, then make a [new release](https://github.com/Khndgai/lightbar/releases/new) with a new tag such as `v1.5.0`. GitHub builds the setup file and adds it a few minutes later.
 
 ## Good to know
+
+The red number on an app is its unread messages, for apps that put it in their window title, such as Discord or WhatsApp.
+
+File search looks at names in your Desktop, Documents, Downloads, Pictures, Music and Videos folders. The list stays in memory on your PC and is dropped after ten minutes without searching. Only choosing "Search the web" sends what you typed to Google.
 
 Settings are saved in `%APPDATA%\LightBar`. Delete that folder to reset.
 
@@ -73,8 +84,8 @@ Your categories are in `categories.txt` in the settings folder. Delete it to sor
 
 Animation speed is set at the top of `src/anim.rs` (`QUICK`, `NORMAL`, `SLOW`).
 
-Replacing the Windows taskbar only hides it. A tiny second `lightbar.exe` waits in the background and brings it back if LightBar closes or crashes. If it ever goes missing: Ctrl+Shift+Esc, right-click Windows Explorer, Restart.
+Replacing the Windows taskbar only hides it. A tiny second `lightbar.exe` waits in the background and brings it back if LightBar closes. After a crash it also starts LightBar again. If it ever goes missing: Ctrl+Shift+Esc, right-click Windows Explorer, Restart.
 
-Code: `start_settings.rs` (the settings page), `start_page.rs` and `home.rs` (the menu's home page), `vinyl.rs`, `quick.rs` (Wi-Fi, Bluetooth, night light, brightness), `osd.rs` (volume and brightness slider), `menu.rs` (right-click menus), `panel.rs` (previews, volume, calendar, forecast), `clipboard.rs`, `timers.rs`, `dates.rs`, `winkey.rs` (Windows key), `tray.rs` (tray icons), `taskbar.rs` (replacing the Windows taskbar), `network.rs`, `install.rs` (shortcuts, updates), `anim.rs` (motion), `wallpaper.rs` (wallpaper colors), `media.rs` (music), `categories.rs` (sorting apps), `weather.rs`, `stats.rs` (CPU and memory), `start.rs` (start menu), `theme.rs` (colours, glass), `main.rs` (bar, input, docking), `apps.rs` (windows, icons, pins), `audio.rs` (volume), `canvas.rs` (drawing).
+Code: `find.rs` (search), `dropping.rs` (files dragged over the bar), `start_settings.rs` (the settings page), `start_page.rs` and `home.rs` (the menu's home page), `vinyl.rs`, `quick.rs` (Wi-Fi, Bluetooth, night light, brightness), `osd.rs` (volume and brightness slider), `menu.rs` (right-click menus), `panel.rs` (previews, volume, calendar, forecast), `clipboard.rs`, `timers.rs`, `dates.rs`, `winkey.rs` (Windows key), `tray.rs` (tray icons), `taskbar.rs` (replacing the Windows taskbar), `network.rs`, `install.rs` (shortcuts, updates), `anim.rs` (motion), `wallpaper.rs` (wallpaper colors), `media.rs` (music), `categories.rs` (sorting apps), `weather.rs`, `stats.rs` (CPU and memory), `start.rs` (start menu), `theme.rs` (colours, glass), `main.rs` (bar, input, docking), `apps.rs` (windows, icons, pins), `audio.rs` (volume), `canvas.rs` (drawing).
 
 If an animation stutters: put an empty file called `frames.on` next to this one and restart the bar. It then writes frame timings (nothing else) to `frames.log`. Delete `frames.on` to stop.

@@ -13,9 +13,10 @@ use windows::{
         Devices::Display::*,
         Foundation::*,
         Graphics::Gdi::*,
+        Media::Audio::{eCapture, eCommunications, Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator, MMDeviceEnumerator},
         Networking::NetworkListManager::*,
-        System::{Com::*, Registry::*, Rpc::*, Variant::*, Wmi::*},
-        UI::WindowsAndMessaging::PostMessageW,
+        System::{Com::*, Power::*, Registry::*, Rpc::*, Variant::*, Wmi::*},
+        UI::WindowsAndMessaging::*,
     },
 };
 
@@ -27,6 +28,10 @@ pub struct State {
     pub bluetooth: Option<bool>,
     pub night: Option<bool>,
     pub brightness: Option<f32>,
+    pub dark: Option<bool>,
+    /// Keeping the PC from going to sleep.
+    pub awake: Option<bool>,
+    pub mic: Option<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -36,6 +41,9 @@ pub enum Cmd {
     Bluetooth(bool),
     Night(bool),
     Brightness(f32),
+    Dark(bool),
+    Awake(bool),
+    Mic(bool),
 }
 
 static SEND: OnceLock<Sender<Cmd>> = OnceLock::new();
@@ -58,6 +66,7 @@ pub fn start(bar: HWND, loaded: u32, bright: u32) {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
+        let mut awake = false;
         while let Ok(first) = rx.recv() {
             let mut todo = vec![first];
             todo.extend(rx.try_iter());
@@ -80,6 +89,27 @@ pub fn start(bar: HWND, loaded: u32, bright: u32) {
                         let _ = set_radio(RadioKind::Bluetooth, on);
                         look = true;
                     }
+                    Cmd::Dark(on) => {
+                        set_dark(on);
+                        look = true;
+                    }
+                    Cmd::Mic(on) => {
+                        if let Some(m) = microphone() {
+                            unsafe {
+                                let _ = m.SetMute(!on, std::ptr::null());
+                            }
+                        }
+                        look = true;
+                    }
+                    Cmd::Awake(on) => {
+                        // Counts for as long as this thread lives.
+                        let how = if on { ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED } else { ES_CONTINUOUS };
+                        unsafe {
+                            SetThreadExecutionState(how);
+                        }
+                        awake = on;
+                        look = true;
+                    }
                     Cmd::Night(on) => {
                         set_night(on);
                         look = true;
@@ -87,7 +117,7 @@ pub fn start(bar: HWND, loaded: u32, bright: u32) {
                 }
             }
             if look {
-                let p = Box::into_raw(Box::new(load(bar)));
+                let p = Box::into_raw(Box::new(State { awake: Some(awake), ..load(bar) }));
                 unsafe {
                     if PostMessageW(Some(HWND(bar as _)), loaded, WPARAM(0), LPARAM(p as isize)).is_err() {
                         drop(Box::from_raw(p));
@@ -109,6 +139,30 @@ fn load(bar: isize) -> State {
         bluetooth: radio(RadioKind::Bluetooth).and_then(|r| r.State().ok()).map(|s| s == RadioState::On),
         night: night_data().and_then(|d| is_night(&d)),
         brightness: brightness(bar),
+        dark: Some(crate::theme::is_dark()),
+        awake: None,
+        mic: microphone().and_then(|m| unsafe { m.GetMute().ok() }).map(|m| !m.as_bool()),
+    }
+}
+
+// ---------- dark mode and the microphone ----------
+
+fn set_dark(on: bool) {
+    let light = (!on) as u32;
+    unsafe {
+        for name in [w!("AppsUseLightTheme"), w!("SystemUsesLightTheme")] {
+            let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, key, name, REG_DWORD.0, Some(&light as *const _ as _), 4);
+        }
+        let what = w!("ImmersiveColorSet");
+        let _ = SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, WPARAM(0), LPARAM(what.as_ptr() as isize), SMTO_ABORTIFHUNG, 200, None);
+    }
+}
+
+fn microphone() -> Option<IAudioEndpointVolume> {
+    unsafe {
+        let all: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        all.GetDefaultAudioEndpoint(eCapture, eCommunications).ok()?.Activate(CLSCTX_ALL, None).ok()
     }
 }
 

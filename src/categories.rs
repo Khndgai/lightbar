@@ -94,7 +94,11 @@ pub fn rank(name: &str, q: &str) -> Option<u8> {
     } else if n.split(|c: char| !c.is_alphanumeric()).any(|p| p.starts_with(q)) {
         Some(1)
     } else {
-        n.contains(q).then_some(2)
+        let words = || n.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+        // Also "vis code", or "vsc" for Visual Studio Code.
+        let parts = q.contains(' ') && q.split_whitespace().all(|p| words().any(|w| w.starts_with(p)));
+        let initials = q.chars().count() > 1 && words().filter_map(|w| w.chars().next()).collect::<String>().starts_with(q);
+        (parts || initials || n.contains(q)).then_some(2)
     }
 }
 
@@ -181,6 +185,14 @@ mod tests {
         assert_eq!(names(3), "Paint");
         assert_eq!(names(4), "Discord");
         assert!(c[5].files);
+    }
+
+    #[test]
+    fn matches_parts_and_initials() {
+        assert_eq!(rank("Visual Studio Code", "vsc"), Some(2));
+        assert_eq!(rank("Visual Studio Code", "vis code"), Some(2));
+        assert_eq!(rank("Visual Studio Code", "code"), Some(1));
+        assert_eq!(rank("Visual Studio Code", "vis x"), None);
     }
 
     #[test]

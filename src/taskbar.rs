@@ -181,9 +181,11 @@ fn start_guard() -> bool {
 }
 
 pub fn guard(process: u32) {
+    let (began, mut code) = (std::time::Instant::now(), 0);
     unsafe {
-        if let Ok(p) = OpenProcess(PROCESS_SYNCHRONIZE, false, process) {
+        if let Ok(p) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, process) {
             WaitForSingleObject(p, INFINITE);
+            let _ = GetExitCodeProcess(p, &mut code);
             let _ = CloseHandle(p);
         }
         // During an update the next version is already waiting to take over.
@@ -196,4 +198,11 @@ pub fn guard(process: u32) {
         }
     }
     restore();
+    // It crashed (rather than being closed): start it again, unless it keeps
+    // doing so.
+    if code >= 0xC000_0000 && began.elapsed().as_secs() > 60 {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = Command::new(exe).spawn();
+        }
+    }
 }

@@ -23,7 +23,7 @@ use crate::{
     apps::{self, Icon, Key, Pin},
     canvas::{inside, make_font, rect, Backdrop, Canvas},
     categories::{self, Category, Entry},
-    clipboard,
+    clipboard, find,
     loader::{self, Done, Job},
     menu,
     theme::Theme,
@@ -40,6 +40,7 @@ use page::{Page, Spot};
 
 const WM_APPS_READY: u32 = WM_APP + 10;
 const WM_LOADED: u32 = WM_APP + 11;
+const WM_FOUND: u32 = WM_APP + 12;
 const WIDTH: i32 = 840;
 const HEIGHT: i32 = 760;
 const SIDEBAR: i32 = 190;
@@ -143,6 +144,8 @@ struct Menu {
     set: apps::Settings,
     sheet: prefs::Sheet,
     wanted: RefCell<Vec<(Key, i32)>>, // icons a page needs
+    finder: Sender<String>,
+    files: (String, Vec<Key>), // found for what was typed
 }
 
 thread_local!(static MENU: RefCell<Option<Menu>> = const { RefCell::new(None) });
@@ -169,6 +172,16 @@ fn symbol(key: &str) -> Option<&'static str> {
         Some("\u{E72B}")
     } else if key == "pick:" {
         Some("\u{E8E5}")
+    } else if key.starts_with("calc:") {
+        Some("\u{E8EF}")
+    } else if key.starts_with("page:") {
+        Some("\u{E713}")
+    } else if key.starts_with("web:") {
+        Some("\u{E774}")
+    } else if key.starts_with("run:") {
+        Some("\u{E756}")
+    } else if key.starts_with("cmd:") {
+        Some("\u{E7E8}")
     } else {
         key.starts_with("timer:").then_some("\u{E916}")
     }
@@ -382,29 +395,7 @@ impl Menu {
             let clips = if q.is_empty() { clipboard::list() } else { clipboard::search(&q) };
             self.add_lines(clips.into_iter().map(clip_line).collect(), &mut y);
         } else if !q.is_empty() {
-            let mut found: Vec<(u8, Key, String)> = Vec::new();
-            let files = self.cats().iter().flat_map(|c| &c.items).chain(self.recent.iter().map(|r| &r.0)).filter(|k| !is_app(k));
-            let all = self.apps.iter().map(|a| (a.key.clone(), a.name.clone())).chain(files.map(|k| (k.clone(), file_name(k))));
-            for (key, name) in all {
-                if let Some(rank) = categories::rank(&name, &q) {
-                    if !found.iter().any(|f| f.1 == key) {
-                        found.push((rank, key, name));
-                    }
-                }
-            }
-            found.sort_by_key(|f| f.0);
-            let mut lines: Vec<(Key, String)> = found.into_iter().map(|f| (f.1, f.2)).collect();
-            let clips = if q.chars().count() > 1 { clipboard::search(&q) } else { vec![] };
-            lines.extend(clips.into_iter().take(5).map(clip_line));
-            if let Some((secs, label)) = timers::parse(&self.query) {
-                let name = format!("Start timer: {}{}", timers::in_words(secs), if label.is_empty() { String::new() } else { format!(" ({label})") });
-                lines.insert(0, (format!("timer:{secs}:{label}"), name));
-            }
-            // "note buy milk" adds a note.
-            if let Some((_, text)) = self.query.trim_start().split_once(' ').filter(|p| p.0.eq_ignore_ascii_case("note") && !p.1.trim().is_empty()) {
-                lines.insert(0, (format!("note:{}", text.trim()), format!("Add note: {}", text.trim())));
-            }
-            self.add_lines(lines, &mut y);
+            self.arrange_results(&q, &mut y);
         } else if let Some(c) = self.cats().get(self.view) {
             let (items, files) = (c.items.clone(), c.files);
             if files {
@@ -429,6 +420,89 @@ impl Menu {
         self.scroll_to(self.scroll);
         self.selected = if q.is_empty() || !self.searching() { None } else { (!self.rows.is_empty()).then_some(0) };
         self.redraw();
+    }
+
+    /// Showing what was found, rather than a page or a name being typed?
+    fn on_results(&self) -> bool {
+        !self.query.trim().is_empty() && self.prompt.is_none() && !self.on_adding() && !self.on_clips()
+    }
+
+    /// Everything that matches, best first, each with a word on what it is.
+    fn arrange_results(&mut self, q: &str, y: &mut i32) {
+        let typed = self.query.trim().to_string();
+        let mut lines: Vec<(Key, String, String)> = vec![];
+        let note = String::from;
+        if let Some((secs, label)) = timers::parse(&self.query) {
+            let name = format!("Start timer: {}{}", timers::in_words(secs), if label.is_empty() { String::new() } else { format!(" ({label})") });
+            lines.push((format!("timer:{secs}:{label}"), name, note("Timer")));
+        }
+        // "note buy milk" adds a note.
+        if let Some((_, text)) = self.query.trim_start().split_once(' ').filter(|p| p.0.eq_ignore_ascii_case("note") && !p.1.trim().is_empty()) {
+            lines.push((format!("note:{}", text.trim()), format!("Add note: {}", text.trim()), note("Note")));
+        }
+        if let Some(v) = find::sum(q).or_else(|| find::convert(q)) {
+            let number = v.split(' ').next().unwrap_or(&v);
+            lines.push((format!("calc:{number}"), format!("= {v}"), note("Enter to copy")));
+        }
+        if let Some(a) = find::address(&typed) {
+            lines.push((format!("web:{a}"), format!("Open {typed}"), note("Website")));
+        }
+        if let Some(p) = find::path(&typed) {
+            lines.push((p.clone(), p, note("Open")));
+        }
+
+        // Apps, files and settings together: by how well they match, and among
+        // equals the apps used most.
+        let mut found: Vec<(u8, usize, Key, String, String)> = vec![];
+        let kind = |k: &str| if is_app(k) { note("App") } else { Path::new(k).parent().map_or(String::new(), |p| file_name(&p.to_string_lossy())) };
+        for a in &self.apps {
+            if let Some(r) = categories::rank(&a.name, q) {
+                let id = a.key.get(4..).unwrap_or("").to_lowercase();
+                let used = self.page.usage.iter().position(|u| u.id == id).unwrap_or(999);
+                found.push((r * 4, used, a.key.clone(), a.name.clone(), kind(&a.key)));
+            }
+        }
+        for (r, page, name) in find::pages(q).into_iter().take(4) {
+            found.push((r * 4 + 1, 0, format!("page:{page}"), name.into(), note("Windows settings")));
+        }
+        for (what, name) in find::commands(q) {
+            found.push((1, 0, format!("cmd:{what}"), name.into(), note("Command")));
+        }
+        let mine = self.cats().iter().flat_map(|c| &c.items).chain(self.recent.iter().map(|r| &r.0)).filter(|k| !is_app(k));
+        for k in mine {
+            if let Some(r) = categories::rank(&file_name(k), q) {
+                found.push((r * 4 + 2, 0, k.clone(), file_name(k), kind(k)));
+            }
+        }
+        // Found on disk a moment later; until then the last ones that still fit.
+        for (i, k) in self.files.1.iter().enumerate() {
+            if let Some(r) = categories::rank(&file_name(k), q) {
+                found.push((r * 4 + 3, i, k.clone(), file_name(k), kind(k)));
+            }
+        }
+        found.sort_by_key(|f| (f.0, f.1));
+        for (.., key, name, about) in found {
+            if !lines.iter().any(|l| l.0 == key) {
+                lines.push((key, name, about));
+            }
+        }
+        if let Some((program, args)) = find::program(&typed) {
+            let run = (format!("run:{program}|{args}"), format!("Run {typed}"), note("Program"));
+            let at = lines.iter().position(|l| !is_app(&l.0)).unwrap_or(lines.len());
+            lines.insert(at, run);
+        }
+        let clips = if q.chars().count() > 1 { clipboard::search(q) } else { vec![] };
+        lines.extend(clips.into_iter().take(3).map(clip_line).map(|(k, n)| (k, n, note("Copied"))));
+        lines.push((format!("web:{}", find::web(&typed)), format!("Search the web for \u{201c}{typed}\u{201d}"), note("Google")));
+
+        let notes: Vec<String> = lines.iter().map(|l| l.2.clone()).collect();
+        self.add_lines(lines.into_iter().map(|l| (l.0, l.1)).collect(), y);
+        for (row, note) in self.rows.iter_mut().zip(notes) {
+            row.note = note;
+        }
+        if self.files.0 != q {
+            let _ = self.finder.send(q.into());
+        }
     }
 
     fn scroll_to(&mut self, y: i32) {
@@ -648,7 +722,7 @@ impl Menu {
             let hint = match self.prompt {
                 None if self.on_clips() => "Search what you copied",
                 None if self.on_adding() => "Search your apps",
-                None | Some(Prompt::Note(_)) => "Search, or type \"timer 10m\"",
+                None | Some(Prompt::Note(_)) => "Search apps, files, settings or the web",
                 Some(Prompt::City) => "City for the weather",
                 Some(Prompt::Name) => "Your name",
                 Some(_) => "Category name",
@@ -760,7 +834,7 @@ impl Menu {
                 let x = spot.right + self.px(14);
                 let end = r.right - self.px(10);
                 let when = c.text_width(small, &row.note);
-                c.text(small, &row.note, rect(end - when - self.px(2), r.top, when + self.px(2), r.bottom - r.top), t.dim, DT_RIGHT);
+                c.text(small, &row.note, rect(end - when - self.px(6), r.top, when + self.px(6), r.bottom - r.top), t.dim, DT_RIGHT);
                 let room = end - x - if when > 0 { when + self.px(10) } else { 0 };
                 c.text(text, &row.name, rect(x, r.top, room, r.bottom - r.top), t.fg, DT_LEFT);
             } else {
@@ -911,6 +985,8 @@ pub fn create(bar: HWND, inst: HINSTANCE) -> windows::core::Result<()> {
                 set: apps::Settings::load(),
                 sheet: Default::default(),
                 wanted: Default::default(),
+                finder: find::start(hwnd, WM_FOUND),
+                files: Default::default(),
             })
         });
     }
@@ -923,12 +999,12 @@ pub fn is_open() -> bool {
 
 /// Put the menu next to the bar.
 fn place() {
-    let Some((hwnd, on_top, w, h, gap)) = with(|m| (m.hwnd, m.on_top, m.px(WIDTH), m.px(HEIGHT), m.px(8))) else { return };
+    let Some((hwnd, on_top, left, w, h, gap)) = with(|m| (m.hwnd, m.on_top, m.set.left, m.px(WIDTH), m.px(HEIGHT), m.px(8))) else { return };
     let b = crate::bar_place();
     unsafe {
         let space = if on_top { GetSystemMetrics(SM_CYSCREEN) - b.bottom } else { b.top };
         let h = h.min(space - gap * 2);
-        let x = (b.left + b.right - w) / 2;
+        let x = if left { b.left } else { (b.left + b.right - w) / 2 };
         let y = if on_top { b.bottom + gap } else { b.top - gap - h };
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
     }
@@ -976,6 +1052,7 @@ pub fn toggle(bar_dpi: i32, bar_on_top: bool) {
         m.drag = None;
         m.before = crate::taskbar::window_in_use();
         m.mouse = (-1, -1);
+        let _ = m.finder.send(String::new()); // get the list of files ready
         // Look again now and then, so newly installed apps show up.
         if m.scanned.is_none_or(|t| t.elapsed().as_secs() > 60) {
             m.scanned = Some(Instant::now());
@@ -1130,11 +1207,56 @@ fn open_selected(hwnd: HWND) {
             }
             close();
         }
+        Some((key, _)) if do_found(hwnd, &key) => {}
         Some((key, _)) => {
             close();
             apps::launch(&key);
         }
         None => {}
+    }
+}
+
+/// Lines in the results that aren't apps or files. False if it is one of those.
+fn do_found(hwnd: HWND, key: &str) -> bool {
+    let Some((kind @ ("calc" | "page" | "web" | "run" | "cmd"), what)) = key.split_once(':') else { return false };
+    if kind == "calc" {
+        clipboard::put(hwnd, what);
+    }
+    close();
+    match kind {
+        "page" => crate::quick::open_settings(what),
+        "web" => apps::launch(what),
+        "run" => {
+            let (program, args) = what.split_once('|').unwrap_or((what, ""));
+            apps::launch_with(program, args);
+        }
+        "cmd" => command(what),
+        _ => {}
+    }
+    true
+}
+
+/// Lock, restart and so on, from the search box or the power menu.
+fn command(what: &str) {
+    let shutdown = |args: &str| unsafe {
+        ShellExecuteW(None, None, w!("shutdown.exe"), &HSTRING::from(args), None, SW_HIDE);
+    };
+    match what {
+        "lock" => unsafe {
+            let _ = LockWorkStation();
+        },
+        "sleep" => unsafe {
+            let _ = SetSuspendState(false, false, false);
+        },
+        "sign out" => shutdown("/l"),
+        "restart" => shutdown("/r /t 0"),
+        "shut down" | "shutdown" => shutdown("/s /t 0"),
+        "empty recycle bin" => unsafe {
+            let _ = SHEmptyRecycleBinW(None, None, 0); // Windows asks first
+        },
+        "screenshot" => crate::screenshot(),
+        "show desktop" => crate::press_win_plus(VK_D),
+        _ => {}
     }
 }
 
@@ -1206,14 +1328,22 @@ fn item_menu(hwnd: HWND) {
     if key.starts_with("clip:") {
         return clip_menu(hwnd, &key);
     }
-    if ["timer:", "note:", "back:", "pick:"].iter().any(|p| key.starts_with(p)) {
+    if ["timer:", "note:", "back:", "pick:", "calc:", "page:", "web:", "run:", "cmd:"].iter().any(|p| key.starts_with(p)) {
         return;
     }
     let mut items = vec![(1, "Open".to_string())];
-    if !is_app(&key) {
+    if is_app(&key) {
+        items.push((4, "Run as administrator".into()));
+    }
+    // For an installed app this is where its program is.
+    let place = if is_app(&key) { apps::as_pin(&key).key } else { key.clone() };
+    if !is_app(&place) {
         items.push((2, "Show in folder".into()));
     }
     items.push((3, if prefs::is_pinned(&key) { "Remove from taskbar" } else { "Add to taskbar" }.into()));
+    if is_app(&key) {
+        items.push((5, "Uninstall...".into()));
+    }
     items.push((0, String::new()));
     items.extend(cats);
     match menu::run(hwnd, &items) {
@@ -1224,7 +1354,15 @@ fn item_menu(hwnd: HWND) {
         }
         2 => {
             close();
-            apps::show_in_folder(&key);
+            apps::show_in_folder(&place);
+        }
+        4 => {
+            close();
+            apps::launch_as_admin(&key);
+        }
+        5 => {
+            close();
+            crate::quick::open_settings("appsfeatures");
         }
         3 => {
             prefs::switch_pin(&key);
@@ -1277,25 +1415,20 @@ fn power_menu(hwnd: HWND) {
         (1, "Lock".to_string()),
         (2, "Sleep".into()),
         (0, String::new()),
+        (5, "Sign out".into()),
         (3, "Restart".into()),
         (4, "Shut down".into()),
     ];
-    let shutdown = |args: &str| unsafe {
-        ShellExecuteW(None, None, w!("shutdown.exe"), &HSTRING::from(args), None, SW_HIDE);
-    };
     let choice = menu::run(hwnd, &items);
     if choice != 0 {
         close();
     }
     match choice {
-        1 => unsafe {
-            let _ = LockWorkStation();
-        },
-        2 => unsafe {
-            let _ = SetSuspendState(false, false, false);
-        },
-        3 => shutdown("/r /t 0"),
-        4 => shutdown("/s /t 0"),
+        1 => command("lock"),
+        2 => command("sleep"),
+        3 => command("restart"),
+        4 => command("shut down"),
+        5 => command("sign out"),
         _ => {}
     }
 }
@@ -1320,6 +1453,13 @@ fn key_down(hwnd: HWND, key: VIRTUAL_KEY) {
                     return;
                 }
                 close();
+            }
+        }
+        VK_RETURN if unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 && GetKeyState(VK_SHIFT.0 as i32) < 0 } => {
+            let app = with(|m| m.rows.get(m.selected?).filter(|r| is_app(&r.key)).map(|r| r.key.clone())).flatten();
+            if let Some(key) = app {
+                close();
+                apps::launch_as_admin(&key);
             }
         }
         VK_RETURN => open_selected(hwnd),
@@ -1359,8 +1499,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_CHAR => {
             with(|m| {
                 match char::from_u32(wp.0 as u32) {
+                    // Ctrl+Backspace takes the last word.
+                    Some('\u{8}' | '\u{7f}') if wp.0 == 0x7f || GetKeyState(VK_CONTROL.0 as i32) < 0 => {
+                        let rest = m.query.trim_end().rfind(' ').map_or(0, |i| i + 1);
+                        m.query.truncate(rest);
+                    }
                     Some('\u{8}') => drop(m.query.pop()),
-                    Some('\u{7f}') => m.query.clear(), // Ctrl+Backspace
+                    Some('\u{16}') => {
+                        let text = clipboard::text(hwnd).unwrap_or_default();
+                        let line = text.trim().lines().next().unwrap_or("");
+                        m.query.extend(line.chars().filter(|c| !c.is_control()).take(200));
+                    }
                     Some(c) if !c.is_control() && m.query.chars().count() < if matches!(m.prompt, Some(Prompt::Note(_))) { 200 } else { 60 } => m.query.push(c),
                     _ => return,
                 }
@@ -1476,6 +1625,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 },
             }
         }
+        WM_FOUND => {
+            let found = *Box::from_raw(lp.0 as *mut (String, Vec<Key>));
+            with(|m| {
+                if m.on_results() && m.query.trim().to_lowercase() == found.0 {
+                    // Keep the line that was chosen, unless it was simply the first.
+                    let chosen = m.selected.filter(|i| *i > 0).and_then(|i| m.rows.get(i)).map(|r| r.key.clone());
+                    let at = m.scroll;
+                    m.files = found;
+                    m.arrange();
+                    m.scroll_to(at);
+                    if let Some(i) = chosen.and_then(|k| m.rows.iter().position(|r| r.key == k)) {
+                        m.selected = Some(i);
+                    }
+                }
+            });
+        }
         WM_LOADED => {
             let done = *Box::from_raw(lp.0 as *mut Done);
             with(|m| match done {
@@ -1512,7 +1677,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     }
                     m.redraw();
                 }
-                Done::App { .. } => {}
+                Done::App { .. } | Done::Opened(_) => {}
             });
         }
         WM_APPS_READY => {

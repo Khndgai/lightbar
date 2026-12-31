@@ -148,6 +148,7 @@ impl Menu {
             ("Bar height", none(), Control::Slide(Slider::Height, s.height, apps::HEIGHT)),
             switch("Hide when not in use", "Slides away. Touch the edge of the screen to bring it back", 40, s.auto_hide),
             ("Position", none(), Control::Pick(vec![(1, "Bottom", !s.top), (1, "Top", s.top)])),
+            ("Apps", none(), Control::Pick(vec![(43, "Center", !s.left), (43, "Left", s.left)])),
             switch("Weather", "", 4, s.weather),
             ("Weather city", none(), Control::Link(Act::City, s.city.clone())),
             switch("CPU and RAM", "", 6, s.stats),
@@ -430,16 +431,16 @@ pub fn let_go() {
 
 pub fn click(hwnd: HWND, act: Act) {
     match act {
-        Act::Do(1) => {
-            // Both options of the position have this number: go to the other side
+        Act::Do(id @ (1 | 43)) => {
+            // Both options have the same number: go to the other side
             // only when that one was clicked.
             let other = with(|m| {
-                let l = m.sheet.lines.iter().find(|l| matches!(&l.control, Control::Pick(o) if o[0].0 == 1))?;
+                let l = m.sheet.lines.iter().find(|l| matches!(&l.control, Control::Pick(o) if o[0].0 == id))?;
                 let right = m.mouse.0 >= (l.at.left + l.at.right) / 2;
-                Some(right != m.set.top)
+                Some(right != if id == 1 { m.set.top } else { m.set.left })
             });
             if other.flatten() == Some(true) {
-                crate::command(1);
+                crate::command(id);
                 with(|m| m.reread());
                 place();
             }

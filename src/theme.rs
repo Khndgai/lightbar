@@ -63,6 +63,10 @@ pub fn windows_blur_on() -> bool {
     personalize(w!("EnableTransparency"), 1) != 0
 }
 
+pub fn is_dark() -> bool {
+    personalize(w!("AppsUseLightTheme"), 1) == 0
+}
+
 fn personalize(name: PCWSTR, default: u32) -> u32 {
     let (mut v, mut size) = (0u32, 4u32);
     let r = unsafe {

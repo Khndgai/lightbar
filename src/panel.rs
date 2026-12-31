@@ -90,6 +90,10 @@ enum Tile {
     Network,
     Bluetooth,
     Night,
+    Dark,
+    Mic,
+    Awake,
+    Shot,
     More,
 }
 
@@ -218,7 +222,7 @@ impl Panel {
                 (340, 50 + m.channels.len() as i32 * 54 + outputs + 10)
             }
             Some(View::Player(p)) => (COVER + 32, if p.length() > 0.0 { 478 } else { 440 }),
-            Some(View::Quick(q)) => (340, 152 + [q.volume.is_some(), q.state.brightness.is_some()].iter().filter(|v| **v).count() as i32 * 46 + 52),
+            Some(View::Quick(q)) => (340, 288 + [q.volume.is_some(), q.state.brightness.is_some()].iter().filter(|v| **v).count() as i32 * 46 + 52),
             Some(View::Calendar(..)) => (308, 372),
             Some(View::Forecast(Some(w))) => (408, 226 + w.days.len() as i32 * 34 + 14),
             Some(View::Forecast(None)) => (300, 130),
@@ -525,10 +529,15 @@ impl Panel {
             (Tile::Network, glyph, name, network, s.wifi.unwrap_or(q.cable)),
             (Tile::Bluetooth, "\u{E702}", "Bluetooth", word(s.bluetooth).into(), s.bluetooth == Some(true)),
             (Tile::Night, "\u{E708}", "Night light", word(s.night).into(), s.night == Some(true)),
+            (Tile::Dark, "\u{E793}", "Dark mode", word(s.dark).into(), s.dark == Some(true)),
+            (Tile::Mic, if s.mic == Some(false) { "\u{F781}" } else { "\u{E720}" }, "Microphone", if s.mic == Some(false) { "Muted" } else { word(s.mic) }.into(), s.mic == Some(true)),
+            (Tile::Awake, "\u{EC32}", "Keep awake", if s.awake == Some(true) { "Won't go to sleep" } else { "Off" }.into(), s.awake == Some(true)),
+            (Tile::Shot, "\u{E722}", "Screenshot", "Pick an area".into(), false),
             (Tile::More, "\u{E712}", "More", "Cast, VPN, hotspot".into(), false),
         ];
         for (i, (tile, glyph, name, under, on)) in tiles.into_iter().enumerate() {
             let r = rect(pad + i as i32 % 2 * (wide + gap), pad + i as i32 / 2 * (tall + gap), wide, tall);
+            let plain = matches!(tile, Tile::More | Tile::Shot);
             let page = rect(r.right - self.px(28), r.top, self.px(28), tall);
             let lit = self.lit.entry(tile).or_insert(Spring::new(on as u8 as f32));
             self.frames.fade(lit, on, anim::NORMAL);
@@ -538,9 +547,9 @@ impl Panel {
             c.text(self.fonts[3], glyph, rect(r.left + self.px(4), r.top, self.px(36), tall), t.fg, DT_CENTER);
             let x = r.left + self.px(42);
             let room = page.left - x;
-            c.text(self.fonts[0], name, rect(x, r.top + self.px(11), room + if tile == Tile::More { self.px(24) } else { 0 }, self.px(20)), t.fg, DT_LEFT);
-            c.text(self.fonts[1], &under, rect(x, r.top + self.px(31), room + if tile == Tile::More { self.px(24) } else { 0 }, self.px(18)), t.dim, DT_LEFT);
-            if tile != Tile::More {
+            c.text(self.fonts[0], name, rect(x, r.top + self.px(11), room + if plain { self.px(24) } else { 0 }, self.px(20)), t.fg, DT_LEFT);
+            c.text(self.fonts[1], &under, rect(x, r.top + self.px(31), room + if plain { self.px(24) } else { 0 }, self.px(18)), t.dim, DT_LEFT);
+            if !plain {
                 let dot = rect(page.left, r.top + (tall - self.px(28)) / 2, self.px(24), self.px(28));
                 c.round(dot, self.px(8) as f32, t.fg, 0.14 * self.glow(Act::Page(tile)));
                 c.text(self.fonts[1], "\u{203A}", dot, t.fg, DT_CENTER);
@@ -549,7 +558,7 @@ impl Panel {
             self.spots.push((Act::Tile(tile), r));
         }
 
-        let mut y = pad + tall * 2 + gap + self.px(12);
+        let mut y = pad + tall * 4 + gap * 3 + self.px(12);
         let levels = [q.volume.map(|v| (v.0 as f32 / 100.0, v.1)), s.brightness.map(|b| (b, false))];
         for (i, (level, muted)) in levels.into_iter().enumerate().filter_map(|(i, l)| Some((i, l?))) {
             let button = rect(pad, y + self.px(7), self.px(32), self.px(32));
@@ -1120,6 +1129,10 @@ fn click(hwnd: HWND, act: Act) {
             close();
             quick::open_settings("");
         }
+        Act::Tile(Tile::Shot) => {
+            close();
+            crate::screenshot();
+        }
         Act::Tile(Tile::More) => {
             close();
             crate::press_win_plus(VK_A); // Windows' own
@@ -1128,6 +1141,9 @@ fn click(hwnd: HWND, act: Act) {
             let page = match tile {
                 Tile::Bluetooth => "bluetooth",
                 Tile::Night => "nightlight",
+                Tile::Dark => "personalization-colors",
+                Tile::Mic => "privacy-microphone",
+                Tile::Awake => "powersleep",
                 _ => "network-status",
             };
             // Show the switch moving at once; the real state follows.
@@ -1136,6 +1152,9 @@ fn click(hwnd: HWND, act: Act) {
                 let (state, make): (_, fn(bool) -> quick::Cmd) = match tile {
                     Tile::Bluetooth => (&mut q.state.bluetooth, quick::Cmd::Bluetooth),
                     Tile::Night => (&mut q.state.night, quick::Cmd::Night),
+                    Tile::Dark => (&mut q.state.dark, quick::Cmd::Dark),
+                    Tile::Mic => (&mut q.state.mic, quick::Cmd::Mic),
+                    Tile::Awake => (&mut q.state.awake, quick::Cmd::Awake),
                     _ => (&mut q.state.wifi, quick::Cmd::Wifi),
                 };
                 let on = !(*state).filter(|_| matches!(act, Act::Tile(_)))?;

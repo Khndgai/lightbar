@@ -105,6 +105,20 @@ pub fn copy(hwnd: HWND, id: u32) -> bool {
     let Some(text) = CLIPS.lock().ok().and_then(|c| c.1.iter().find(|c| c.id == id).map(|c| c.text.clone())) else {
         return false;
     };
+    put(hwnd, &text)
+}
+
+/// The text that is on the clipboard now.
+pub fn text(hwnd: HWND) -> Option<String> {
+    unsafe {
+        OpenClipboard(Some(hwnd)).ok()?;
+        let t = current();
+        let _ = CloseClipboard();
+        t
+    }
+}
+
+pub fn put(hwnd: HWND, text: &str) -> bool {
     let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
     unsafe {
         if OpenClipboard(Some(hwnd)).is_err() {

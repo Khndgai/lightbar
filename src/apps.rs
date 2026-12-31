@@ -384,7 +384,7 @@ pub fn user_folders() -> Vec<String> {
 
 /// The last few files opened on this PC, newest first.
 /// The files opened last, and how many seconds ago.
-pub fn recent_files() -> Vec<(String, u64)> {
+pub fn recent_files(most: usize) -> Vec<(String, u64)> {
     let dir = PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("Microsoft\\Windows\\Recent");
     let mut links: Vec<_> = std::fs::read_dir(dir)
         .into_iter()
@@ -394,8 +394,8 @@ pub fn recent_files() -> Vec<(String, u64)> {
         .collect();
     links.sort_by(|a, b| b.0.cmp(&a.0));
     let mut out: Vec<(String, u64)> = Vec::new();
-    for (when, link) in links.into_iter().take(40) {
-        if out.len() == 10 {
+    for (when, link) in links.into_iter().take(most * 4) {
+        if out.len() == most {
             break;
         }
         // Skip network paths: checking them can hang when the network is down.
@@ -414,12 +414,18 @@ pub fn show_in_folder(path: &str) {
 
 /// Starting a program can take a while, so do it without holding up the bar.
 fn run(file: String, args: String) {
+    run_as(file, args, false);
+}
+
+fn run_as(file: String, args: String, admin: bool) {
+    let file = newest_version(&file).unwrap_or(file);
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         let (file, args) = (HSTRING::from(file), HSTRING::from(args));
         let mut info = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOASYNC, // finish before this thread ends
+            lpVerb: if admin { windows::core::w!("runas") } else { PCWSTR::null() },
             lpFile: PCWSTR(file.as_ptr()),
             lpParameters: PCWSTR(args.as_ptr()),
             nShow: SW_SHOWNORMAL.0,
@@ -498,6 +504,78 @@ fn choose(folder: bool, picture: bool) -> Option<String> {
 
 pub fn launch(key: &str) {
     run(shell_path(key), String::new());
+}
+
+pub fn launch_with(key: &str, args: &str) {
+    run(shell_path(key), args.into());
+}
+
+/// Windows asks for permission first.
+pub fn launch_as_admin(key: &str) {
+    run_as(shell_path(key), String::new(), true);
+}
+
+/// Some apps, such as Discord, live in a folder per version, so after an update
+/// the old path is gone. Find the version that is there now.
+fn newest_version(path: &str) -> Option<String> {
+    let p = Path::new(path);
+    let (dir, name) = (p.parent()?, p.file_name()?);
+    if !dir.file_name()?.to_str()?.starts_with("app-") || p.exists() {
+        return None;
+    }
+    let all = std::fs::read_dir(dir.parent()?).ok()?.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("app-"));
+    let best = all.map(|e| e.path().join(name)).filter(|f| f.is_file()).max_by_key(|f| f.metadata().and_then(|m| m.modified()).ok())?;
+    Some(best.to_string_lossy().into_owned())
+}
+
+/// The program that opens this kind of file: its path, and its name if it came
+/// from the Store.
+pub fn opens_with(path: &str) -> (String, String) {
+    let end = Path::new(path).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let ask = |what| {
+        let (mut buf, mut n) = ([0u16; 400], 400u32);
+        let r = unsafe { AssocQueryStringW(ASSOCF_NONE, what, &HSTRING::from(end.as_str()), PCWSTR::null(), Some(PWSTR(buf.as_mut_ptr())), &mut n) };
+        let n = buf.iter().position(|c| *c == 0).unwrap_or(0);
+        if r.is_ok() { String::from_utf16_lossy(&buf[..n]) } else { String::new() }
+    };
+    if end.is_empty() { Default::default() } else { (ask(ASSOCSTR_EXECUTABLE), ask(ASSOCSTR_APPID)) }
+}
+
+/// What a browser calls its private windows, and how to open one.
+pub fn private_window(key: &str) -> Option<(&'static str, &'static str)> {
+    let exe = key.rsplit('\\').next()?.to_lowercase();
+    Some(match exe.as_str() {
+        "chrome.exe" | "brave.exe" | "vivaldi.exe" | "chromium.exe" => ("New incognito window", "--incognito"),
+        "msedge.exe" => ("New InPrivate window", "--inprivate"),
+        "firefox.exe" | "zen.exe" | "librewolf.exe" => ("New private window", "-private-window"),
+        "opera.exe" | "opera_gx.exe" => ("New private window", "--private"),
+        _ => return None,
+    })
+}
+
+/// Many apps put the number of unread messages in their title: "(3) Discord".
+pub fn unread(title: &str) -> u32 {
+    let inner = title.trim_start().strip_prefix('(').and_then(|t| t.split_once(')'));
+    inner.and_then(|(n, _)| n.trim_end_matches('+').parse().ok()).filter(|n| *n < 10_000).unwrap_or(0)
+}
+
+/// End an app that doesn't respond.
+pub fn force_quit(windows: &[HWND]) {
+    let mut done = vec![];
+    for h in windows {
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(*h, Some(&mut pid));
+            if pid == 0 || done.contains(&pid) {
+                continue;
+            }
+            done.push(pid);
+            if let Ok(p) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+                let _ = TerminateProcess(p, 1);
+                let _ = CloseHandle(p);
+            }
+        }
+    }
 }
 
 const fn prop(fmtid: u128, pid: u32) -> PROPERTYKEY {
@@ -673,6 +751,8 @@ pub struct Settings {
     pub tile: i32,
     /// Slide out of the way while the mouse is elsewhere.
     pub auto_hide: bool,
+    /// Start and the apps on the left instead of in the middle.
+    pub left: bool,
     pub top: bool,
     pub glass: u8,
     pub city: String,
@@ -714,6 +794,7 @@ impl Settings {
             height: size("bar_height", HEIGHT, 44),
             tile: size("menu_icon_size", TILE, 40),
             auto_hide: find("auto_hide").is_some_and(|v| v == "1"),
+            left: find("apps_left").is_some_and(|v| v == "1"),
             top: find("top").is_some_and(|v| v == "1"),
             glass: find("glass").and_then(|v| v.parse().ok()).unwrap_or(0),
             city: find("city").unwrap_or_else(|| "Ulaanbaatar".into()),
@@ -740,7 +821,7 @@ impl Settings {
             "top={}\nglass={}\ncity={}\nweather={}\nstats={}\nmusic={}\ncolors={}\nanimations={}\nreplace={}\nwin_key={}\npreviews={}\nclipboard={}\nlevels={}\nupdates={}\n",
             self.top as u8, self.glass, self.city, self.weather as u8, self.stats as u8, self.music as u8, self.palette, self.animations as u8, self.replace as u8, self.win_key as u8, self.previews as u8, self.clipboard as u8, self.levels as u8, self.updates as u8
         );
-        out += &format!("icon_size={}\nbar_height={}\nmenu_icon_size={}\nauto_hide={}\n", self.icon, self.height, self.tile, self.auto_hide as u8);
+        out += &format!("icon_size={}\nbar_height={}\nmenu_icon_size={}\nauto_hide={}\napps_left={}\n", self.icon, self.height, self.tile, self.auto_hide as u8, self.left as u8);
         for p in &self.pins {
             out += &format!("pin={p}\n");
         }
@@ -835,6 +916,27 @@ mod tests {
         assert!(hub.covers("C:\\L\\Hub\\app-3.1\\Hub.exe"));
         assert!(!hub.covers("C:\\L\\Other\\Hub.exe"));
         assert_eq!(pin_for("app:x", "C:\\a\\Update.exe", "").stub, None);
+    }
+
+    #[test]
+    fn unread_numbers_come_from_the_title() {
+        assert_eq!(unread("(3) Discord | #general"), 3);
+        assert_eq!(unread("(99+) WhatsApp"), 99);
+        assert_eq!(unread("Notes (3)"), 0);
+        assert_eq!(unread("(draft) letter"), 0);
+        assert_eq!(unread("Discord"), 0);
+    }
+
+    #[test]
+    fn a_moved_version_is_found_again() {
+        let dir = std::env::temp_dir().join("lightbar-version-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("app-1.1")).unwrap();
+        std::fs::write(dir.join("app-1.1\\Chat.exe"), "").unwrap();
+        let old = dir.join("app-1.0\\Chat.exe").to_string_lossy().into_owned();
+        assert_eq!(newest_version(&old), Some(old.replace("1.0", "1.1")));
+        assert_eq!(newest_version("C:\\nothing\\x.exe"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

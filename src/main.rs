@@ -7,6 +7,8 @@ mod canvas;
 mod categories;
 mod clipboard;
 mod dates;
+mod dropping;
+mod find;
 mod home;
 mod media;
 mod menu;
@@ -53,7 +55,7 @@ use windows::{
         Globalization::*,
         Graphics::Gdi::*,
         System::{
-            Com::*, DataExchange::AddClipboardFormatListener, LibraryLoader::GetModuleHandleW, Power::*, SystemInformation::GetLocalTime,
+            DataExchange::AddClipboardFormatListener, LibraryLoader::GetModuleHandleW, Power::*, SystemInformation::GetLocalTime,
             Threading::{AttachThreadInput, CreateMutexW, GetCurrentThread, GetCurrentThreadId, SetThreadPriority, WaitForSingleObject, THREAD_PRIORITY_HIGHEST},
         },
         UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
@@ -81,6 +83,8 @@ const TIMER_PASTE: usize = 11;
 const TIMER_ALERT: usize = 12;
 const TIMER_OFFER: usize = 13;
 const TIMER_AWAY: usize = 14;
+const TIMER_SPRING: usize = 15;
+const TIMER_LEFT: usize = 16;
 const TIMER_REFRESH: usize = 2;
 const TIMER_STATS: usize = 3;
 const TIMER_CHECK: usize = 5;
@@ -90,12 +94,14 @@ const TIMER_WEATHER: usize = 4;
 const STATS_EVERY_MS: u32 = 2000;
 /// Album art.
 const ART: i32 = 28;
+const LEFT_SIDE: [Hit; 3] = [Hit::Weather, Hit::Stats, Hit::Timer];
 /// Space around the floating bar.
 const MARGIN: i32 = 6;
 
 // Not provided by the `windows` crate (values from winuser.h / winnt.h).
 const HSHELL_RUDEAPPACTIVATED: u32 = 0x8004;
 const HSHELL_FLASH: u32 = 0x8006;
+const HSHELL_REDRAW: u32 = 6;
 const GUID_BATTERY_PERCENTAGE_REMAINING: windows::core::GUID =
     windows::core::GUID::from_u128(0xa7ad8041_b45a_4cae_87a3_eecbb468a9e1);
 
@@ -137,6 +143,7 @@ enum Hit {
     Tray,
     Icon(usize),
     Timer,
+    Desktop,
 }
 
 struct Group {
@@ -145,6 +152,8 @@ struct Group {
     windows: Vec<HWND>,
     pinned: bool,
     attention: bool,
+    /// Unread messages, if the app says so.
+    badge: u32,
 }
 
 /// Where each thing on the bar is in its movement; 0.0 to 1.0 except `x`.
@@ -175,6 +184,7 @@ struct App {
     text: HFONT,
     glyph: HFONT,
     small: HFONT,
+    tiny: HFONT,
     theme: Theme,
     settings: Settings,
     groups: Vec<Group>,
@@ -226,8 +236,23 @@ struct App {
     /// Out of sight, or on its way there, until the mouse comes back.
     away: bool,
     out: Spring,
-    /// An invisible line along the edge that notices the mouse.
+    /// An invisible line along the edge that passes the mouse on to the bar.
     edge: HWND,
+    /// The main colour of each icon, for the glow behind it.
+    colors: HashMap<Key, u32>,
+    /// Recent files: path, and the program that opens it (path and Store name).
+    opened: Vec<(Key, String, String)>,
+    /// Something is being dragged over the bar; true if it is files.
+    guest: Option<bool>,
+}
+
+impl Group {
+    /// Unread messages, from the titles. Not for browsers: that would be
+    /// whichever page happens to be open.
+    fn count(&mut self) -> bool {
+        let n = if apps::private_window(&self.key).is_some() { 0 } else { self.windows.iter().map(|h| apps::unread(&apps::title(*h))).max().unwrap_or(0) };
+        std::mem::replace(&mut self.badge, n) != n
+    }
 }
 
 impl App {
@@ -247,6 +272,8 @@ impl App {
             let _ = DeleteObject(self.text.into());
             let _ = DeleteObject(self.glyph.into());
             let _ = DeleteObject(self.small.into());
+            let _ = DeleteObject(self.tiny.into());
+            self.tiny = make_font(w!("Segoe UI Variable Text"), self.px(10), 600);
             self.small = make_font(w!("Segoe UI Variable Text"), self.px(11), 400);
             self.text = make_font(w!("Segoe UI Variable Text"), self.px(13), 400);
             self.glyph = make_font(w!("Segoe Fluent Icons"), self.px(16), 400);
@@ -277,12 +304,12 @@ impl App {
         for g in std::mem::take(&mut self.groups) {
             let pinned = self.settings.pins.iter().any(|p| apps::same(p, &g.key));
             if pinned || !g.windows.is_empty() {
-                groups.push(Group { windows: vec![], pinned, attention: false, ..g });
+                groups.push(Group { windows: vec![], pinned, attention: false, badge: 0, ..g });
             }
         }
         for key in &self.settings.pins {
             if !groups.iter().any(|g| apps::same(&g.key, key)) {
-                groups.push(Group { key: key.clone(), name: String::new(), windows: vec![], pinned: true, attention: false });
+                groups.push(Group { key: key.clone(), name: String::new(), windows: vec![], pinned: true, attention: false, badge: 0 });
             }
         }
         // EnumWindows lists front-to-back; reversed gives a steadier order.
@@ -290,7 +317,7 @@ impl App {
             let Some(key) = self.keys.get(h) else { continue };
             let key = self.pinned.iter().find(|p| p.covers(&key)).map_or(key, |p| p.key.clone());
             let i = groups.iter().position(|g| apps::same(&g.key, &key)).unwrap_or_else(|| {
-                groups.push(Group { key, name: String::new(), windows: vec![], pinned: false, attention: false });
+                groups.push(Group { key, name: String::new(), windows: vec![], pinned: false, attention: false, badge: 0 });
                 groups.len() - 1
             });
             groups[i].windows.push(h);
@@ -301,6 +328,7 @@ impl App {
         let size = self.px(self.settings.icon);
         for g in &mut groups {
             g.windows.sort_by_key(|h| h.0 as isize); // stable menu order
+            g.count();
             g.name = self.names.entry(g.key.clone()).or_insert_with(|| apps::short_name(&g.key)).clone();
             if self.asked_px.get(&g.key) != Some(&size) && !self.waiting.contains(&g.key) {
                 self.asked_px.insert(g.key.clone(), size);
@@ -345,10 +373,18 @@ impl App {
     }
 
     fn hit(&self, x: i32, y: i32) -> Hit {
-        self.layout
-            .iter()
-            .find(|(_, r)| inside(r, x, y))
-            .map_or(Hit::None, |(h, _)| *h)
+        // The gaps between buttons and the space around the bar count too, so
+        // the mouse can simply be thrown at the edge of the screen.
+        let (r, m) = (bar_place(), self.px(MARGIN) + 1);
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        if x < -m || y < -m || x > w + m || y > h + m {
+            return Hit::None;
+        }
+        let (edge, half) = (self.px(5), self.px(2));
+        let (x, y) = (x.clamp(edge, (w - edge).max(edge)), h / 2);
+        let near = |r: &RECT, by: i32| inside(&RECT { left: r.left - by, right: r.right + by, ..*r }, x, y);
+        let find = |by: i32| self.layout.iter().find(|(_, r)| near(r, by)).map(|l| l.0);
+        find(0).or_else(|| find(half)).unwrap_or(Hit::None)
     }
 
     /// For the now playing panel.
@@ -376,7 +412,7 @@ impl App {
             },
             Hit::Volume => match self.volume {
                 Some((_, true)) => "Muted. Middle-click to unmute".into(),
-                Some((p, _)) => format!("Volume {p}%. Scroll to change, click for the mixer"),
+                Some((p, _)) => format!("Volume {p}%. Scroll to change, click for each app"),
                 None => String::new(),
             },
             Hit::Battery => self.battery.map_or(String::new(), |(p, c)| {
@@ -407,6 +443,7 @@ impl App {
                 [t] if t.label.is_empty() => "Timer. Click to pause or cancel".into(),
                 list => list.iter().map(|t| format!("{} {}", t.text(), t.label)).collect::<Vec<_>>().join(", "),
             },
+            Hit::Desktop => "Show desktop".into(),
             Hit::None => String::new(),
         }
     }
@@ -438,7 +475,7 @@ impl App {
                 _ => (format!("{hit:?}"), hit == Hit::Start && menu_open),
             };
             // These sit next to the tray icons and move along with them.
-            let slides = matches!(hit, Hit::Tray | Hit::Song | Hit::Previous | Hit::Play | Hit::Next);
+            let slides = matches!(hit, Hit::Tray | Hit::Song | Hit::Previous | Hit::Play | Hit::Next) || (self.settings.left && LEFT_SIDE.contains(&hit));
             let x = r.left as f32 + if slides { slide } else { 0.0 };
             let mut m = old.remove(&id).unwrap_or(Motion { x: Spring::new(x), shown: Spring::new(first as u8 as f32), ..Default::default() });
             f.fade(&mut m.hover, self.hover == hit, anim::QUICK);
@@ -496,16 +533,21 @@ impl App {
         let mut edge = gap;
         let sun = self.px(20);
         let degrees = self.weather.as_ref().map_or("--".into(), |w| format!("{}\u{b0}", w.temp));
+        let sky = self.weather.as_ref().map_or("", |w| w.sky_name());
         if self.settings.weather {
-            let bw = pad * 2 + sun + self.px(6) + c.text_width(self.text, &degrees);
+            let words = c.text_width(self.text, &degrees).max(if two_lines { c.text_width(self.small, sky) } else { 0 });
+            let bw = pad * 2 + sun + self.px(7) + words;
             self.layout.push((Hit::Weather, rect(edge, gap, bw, btn)));
             pills.push(rect(edge, gap, bw, btn));
             edge += bw + gap;
         }
         // Fixed widths, so the numbers don't make things jump around.
-        let (label_w, value_w) = (c.text_width(self.text, "RAM ") + self.px(4), c.text_width(self.text, "100%") + self.px(8));
+        let font = if two_lines { self.small } else { self.text };
+        let (label_w, value_w) = (c.text_width(font, "RAM ") + self.px(4), c.text_width(font, "100%") + self.px(if two_lines { 4 } else { 8 }));
+        let meter = self.px(38);
         if self.settings.stats {
-            let bw = pad * 2 + (label_w + value_w) * 2;
+            // Two short rows, or side by side on a thin bar.
+            let bw = pad * 2 + if two_lines { label_w + meter + value_w } else { (label_w + value_w) * 2 };
             self.layout.push((Hit::Stats, rect(edge, gap, bw, btn)));
             pills.push(rect(edge, gap, bw, btn));
             edge += bw + gap;
@@ -521,9 +563,12 @@ impl App {
         }
 
         // Right side, laid out from the edge inwards: clock, status, music.
-        let clock = format!("{}   {}", day(), time());
-        let clock_w = c.text_width(self.text, &clock) + pad * 3;
-        let mut right = w - gap - clock_w;
+        let (day, time) = (day(), time());
+        let clock = format!("{day}   {time}");
+        let clock_w = if two_lines { c.text_width(self.text, &time).max(c.text_width(self.small, &day)) + pad * 2 } else { c.text_width(self.text, &clock) + pad * 2 };
+        let corner = self.px(12);
+        self.layout.push((Hit::Desktop, rect(w - gap - corner, gap, corner, btn)));
+        let mut right = w - gap - corner - clock_w;
         self.layout.push((Hit::Clock, rect(right, gap, clock_w, btn)));
         let mut status = Vec::new();
         if let Some((p, charging)) = self.battery {
@@ -599,7 +644,15 @@ impl App {
         let n = self.groups.len() as i32;
         let slot = (btn + gap).min((right - edge - gap) / (n + 1)).max(1);
         let total = slot * (n + 1) - gap;
-        let left = ((w - total) / 2).min(right - gap - total).max(edge);
+        let on_left = self.settings.left;
+        let left = if on_left { gap } else { ((w - total) / 2).min(right - gap - total).max(edge) };
+        if on_left {
+            // The rest moves over to the other side.
+            let by = right - edge;
+            let moved = |r: RECT| RECT { left: r.left + by, right: r.right + by, ..r };
+            self.layout.iter_mut().filter(|l| LEFT_SIDE.contains(&l.0)).for_each(|l| l.1 = moved(l.1));
+            pills.iter_mut().for_each(|p| *p = moved(*p));
+        }
         self.layout.push((Hit::Start, rect(left, gap, (slot - gap).max(1), btn)));
         for i in 0..self.groups.len() {
             self.layout.push((Hit::App(i), rect(left + slot * (i as i32 + 1), gap, (slot - gap).max(1), btn)));
@@ -612,9 +665,11 @@ impl App {
         }
 
         let (pill, strength) = if t.light { (0xFFFFFF, 0.35) } else { (0x000000, 0.22) };
+        c.shift.0 = if on_left { slide } else { 0.0 };
         for p in pills {
             c.round(p, radius, pill, strength);
         }
+        c.shift.0 = 0.0;
         c.fade_at(status_pill, radius, (pill, pill), strength);
         let menu_open = start::is_open();
         self.advance(menu_open, fresh, slide);
@@ -647,9 +702,11 @@ impl App {
             if hit == Hit::Start {
                 c.fade(r, radius, (t.wash[0], t.wash[1]), 0.55 * active);
             }
-            c.round(r, radius, t.fg, 0.12 * hover + 0.08 * press);
+            if hit != Hit::Desktop {
+                c.round(r, radius, t.fg, 0.10 * hover + 0.08 * press);
+            }
             // Icons grow in when they appear and dip slightly when pressed.
-            let size = if is_held(hit) { 1.12 } else { (0.5 + 0.5 * shown) * (1.0 - 0.14 * press) };
+            let size = if is_held(hit) { 1.12 } else { (0.5 + 0.5 * shown) * (1.0 - 0.14 * press) * (1.0 + 0.10 * hover) };
             let (rw, rh) = (r.right - r.left, r.bottom - r.top);
             let mut button = |code: u32, size: HFONT| {
                 c.text(size, &char::from_u32(code).unwrap_or(' ').to_string(), r, t.fg, DT_CENTER);
@@ -671,6 +728,11 @@ impl App {
                     let g = &self.groups[i];
                     if g.attention {
                         c.round(r, radius, 0xE8912D, 0.45);
+                    }
+                    if let Some(rgb) = self.colors.get(&g.key).filter(|_| hover > 0.0) {
+                        // A pool of the icon's own colour.
+                        let middle = ((r.left + r.right) as f32 / 2.0, (r.top + r.bottom) as f32 / 2.0);
+                        c.glow(middle, rw as f32 * 0.62, *rgb, 0.45 * hover);
                     }
                     if let Some(Some(icon)) = self.icons.get(&g.key) {
                         // Until it is loaded again after a change of size.
@@ -699,8 +761,29 @@ impl App {
                             c.fade_at([x, y0, x + self.px(4) as f32, y1], lh as f32 / 2.0, (t.fg, t.fg), a);
                         }
                     }
+                    if g.badge > 0 {
+                        let words = if g.badge > 99 { "99+".into() } else { g.badge.to_string() };
+                        let bh = self.px(15);
+                        let bw = (c.text_width(self.tiny, &words) + self.px(8)).max(bh);
+                        let half = self.px(self.settings.icon) / 2;
+                        // Over the icon's corner, but inside the button.
+                        let x = (r.left + rw / 2 + half - bw + self.px(6)).min(r.right - bw);
+                        let spot = rect(x, (r.top + rh / 2 - half - self.px(5)).max(r.top), bw, bh);
+                        c.round(spot, bh as f32 / 2.0, 0xE5484D, 1.0);
+                        c.text(self.tiny, &words, spot, 0xFFFFFF, DT_CENTER);
+                    }
+                }
+                Hit::Clock if two_lines => {
+                    let top = r.top + (rh - self.px(36)) / 2;
+                    c.text(self.text, &time, rect(r.left, top + self.px(1), rw - pad, self.px(18)), t.fg, DT_RIGHT);
+                    c.text(self.small, &day, rect(r.left, top + self.px(17), rw - pad, self.px(16)), t.dim, DT_RIGHT);
                 }
                 Hit::Clock => c.text(self.text, &clock, r, t.fg, DT_CENTER),
+                Hit::Desktop => {
+                    let (lw, lh) = (self.px(3) as f32, rh as f32 * (0.34 + 0.16 * hover));
+                    let (x, y) = ((r.left + r.right) as f32 / 2.0 - lw / 2.0, (r.top + r.bottom) as f32 / 2.0 - lh / 2.0);
+                    c.fade_at([x, y, x + lw, y + lh], lw / 2.0, (t.fg, t.fg), 0.22 + 0.6 * hover);
+                }
                 Hit::Timer => {
                     if let Some((words, paused)) = &count {
                         let icon = if *paused { "\u{E769}" } else { "\u{E916}" };
@@ -719,6 +802,10 @@ impl App {
                     if let Some(l) = &self.language {
                         c.text(self.text, l, r, t.fg, DT_CENTER);
                     }
+                }
+                Hit::Battery if self.battery.is_some_and(|(p, charging)| p <= 15 && !charging) => {
+                    let code = status.iter().find(|s| s.0 == hit).map_or(0x20, |s| s.1);
+                    c.text(self.glyph, &char::from_u32(code).unwrap_or(' ').to_string(), r, 0xFF6A5C, DT_CENTER);
                 }
                 Hit::Volume | Hit::Battery | Hit::Network => {
                     button(status.iter().find(|s| s.0 == hit).map_or(0x20, |s| s.1), self.glyph);
@@ -745,18 +832,44 @@ impl App {
                             c.text(self.text, &track.title, rect(x, r.top + (rh - self.px(36)) / 2 + self.px(1), room, self.px(18)), t.fg, DT_LEFT);
                             c.text(self.small, &track.artist, rect(x, r.top + (rh - self.px(36)) / 2 + self.px(17), room, self.px(16)), t.dim, DT_LEFT);
                         }
+                        // How far along the song is.
+                        if let Some(p) = self.place.filter(|p| p.length > 0.0 && two_lines) {
+                            let y = (r.bottom - self.px(3)) as f32;
+                            let (x, end, thin) = (x as f32, (r.right - self.px(4)) as f32, self.px(2) as f32);
+                            let at = x + (end - x) * (p.now() / p.length) as f32;
+                            c.fade_at([x, y, end, y + thin], thin / 2.0, (t.fg, t.fg), 0.12);
+                            c.fade_at([x, y, at.max(x + thin), y + thin], thin / 2.0, (lerp(t.wash[0], 0xFFFFFF, 0.25), lerp(t.wash[2], 0xFFFFFF, 0.25)), 1.0);
+                        }
                     }
                 }
                 Hit::Weather => {
                     if let Some(w) = &self.weather {
                         weather::draw(&mut c, w.code, w.day, r.left + pad, r.top + (rh - sun) / 2, sun, t.light);
                     }
-                    let x = r.left + pad + sun + self.px(6);
-                    c.text(self.text, &degrees, rect(x, r.top, r.right - x, rh), t.fg, DT_LEFT);
+                    let x = r.left + pad + sun + self.px(7);
+                    if two_lines && !sky.is_empty() {
+                        let top = r.top + (rh - self.px(36)) / 2;
+                        c.text(self.text, &degrees, rect(x, top + self.px(1), r.right - x, self.px(18)), t.fg, DT_LEFT);
+                        c.text(self.small, sky, rect(x, top + self.px(17), r.right - x, self.px(16)), t.dim, DT_LEFT);
+                    } else {
+                        c.text(self.text, &degrees, rect(x, r.top, r.right - x, rh), t.fg, DT_LEFT);
+                    }
                 }
                 Hit::Stats => {
                     let mut x = r.left + pad;
-                    for (label, value, tint) in [("CPU", self.stats.cpu, t.wash[0]), ("RAM", self.stats.ram, t.wash[2])] {
+                    for (i, (label, value, tint)) in [("CPU", self.stats.cpu, t.wash[0]), ("RAM", self.stats.ram, t.wash[2])].into_iter().enumerate() {
+                        if two_lines {
+                            let row = self.px(16);
+                            let y = r.top + rh / 2 + if i == 0 { -row } else { 0 };
+                            c.text(self.small, label, rect(x, y, label_w, row), t.dim, DT_LEFT);
+                            c.text(self.small, &format!("{value}%"), rect(x + label_w + meter, y, value_w, row), t.fg, DT_RIGHT);
+                            let mh = self.px(4);
+                            let bar = rect(x + label_w, y + (row - mh) / 2, meter, mh);
+                            let tint = if value >= 90 { 0xFF5A4F } else { lerp(tint, 0xFFFFFF, 0.2) };
+                            c.round(bar, mh as f32 / 2.0, t.fg, 0.14);
+                            c.round(rect(bar.left, bar.top, (meter * value as i32 / 100).max(mh), mh), mh as f32 / 2.0, tint, 1.0);
+                            continue;
+                        }
                         let line = rh - self.px(5);
                         c.text(self.text, label, rect(x, r.top, label_w, line), t.dim, DT_LEFT);
                         c.text(self.text, &format!("{value}%"), rect(x + label_w, r.top, value_w, line), t.fg, DT_LEFT);
@@ -1264,7 +1377,7 @@ pub fn reveal() {
 /// Runs while a bar that hides is visible: leave when it isn't needed.
 fn leave_soon(hwnd: HWND) {
     thread_local!(static IDLE: Cell<u32> = const { Cell::new(0) });
-    let Some((hides, m, dragging)) = with(|a| (a.settings.auto_hide, a.px(MARGIN), a.drag.is_some())) else { return };
+    let Some((hides, m, dragging)) = with(|a| (a.settings.auto_hide, a.px(MARGIN), a.drag.is_some() || a.guest.is_some())) else { return };
     if !hides {
         unsafe {
             let _ = KillTimer(Some(hwnd), TIMER_AWAY);
@@ -1302,10 +1415,16 @@ fn covers_screen(h: HWND) -> bool {
     }
 }
 
-/// The line along the edge is only there while the bar is hidden, and never in
-/// front of a game.
+/// The invisible line along the edge is never in front of a game.
 fn watch_edge() {
-    let Some((edge, wanted, top, m, thin)) = with(|a| (a.edge, a.settings.auto_hide && a.away && a.out.at == 0.0, a.settings.top, a.px(MARGIN), a.px(2))) else { return };
+    // With the bar in sight it fills the gap up to the edge, so that clicks
+    // there reach the bar. It is only a sliver while the bar is hidden.
+    let Some((edge, wanted, top, m, thin)) = with(|a| {
+        let gone = a.away && a.out.at == 0.0;
+        (a.edge, gone || (!a.away && !a.fullscreen), a.settings.top, a.px(MARGIN), if gone { a.px(2) } else { a.px(MARGIN) })
+    }) else {
+        return;
+    };
     unsafe {
         if wanted && !covers_screen(GetForegroundWindow()) {
             let r = bar_place();
@@ -1317,10 +1436,26 @@ fn watch_edge() {
     }
 }
 
+fn on_bar_or_edge() -> bool {
+    let Some((top, m, away)) = with(|a| (a.settings.top, a.px(MARGIN), a.away)) else { return false };
+    let (mut r, mut p) = (bar_place(), POINT::default());
+    if top { r.top -= m } else { r.bottom += m }
+    unsafe { GetCursorPos(&mut p).is_ok() && !away && inside(&r, p.x, p.y) }
+}
+
+/// A place on the edge line, as seen from the bar.
+fn on_bar(edge: HWND, lp: LPARAM) -> (i32, i32) {
+    let (r, mut p) = (bar_place(), POINT { x: lp.0 as i16 as i32, y: (lp.0 >> 16) as i16 as i32 });
+    unsafe {
+        let _ = ClientToScreen(edge, &mut p);
+    }
+    (p.x - r.left, p.y - r.top)
+}
+
 fn make_edge(inst: HINSTANCE) -> windows::core::Result<HWND> {
     unsafe extern "system" fn edge(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
-            WM_MOUSEMOVE | WM_LBUTTONDOWN => {
+            WM_MOUSEMOVE | WM_LBUTTONDOWN if with(|a| a.away) == Some(true) => {
                 if covers_screen(GetForegroundWindow()) {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 } else {
@@ -1328,6 +1463,23 @@ fn make_edge(inst: HINSTANCE) -> windows::core::Result<HWND> {
                 }
                 LRESULT(0)
             }
+            WM_MOUSEMOVE => {
+                let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                let _ = TrackMouseEvent(&mut t);
+                let (x, y) = on_bar(hwnd, lp);
+                set_hover(BAR.get(), with(|a| a.hit(x, y)).unwrap_or(Hit::None));
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                SendMessageW(BAR.get(), WM_MOUSELEAVE, None, None);
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONUP => {
+                let (x, y) = on_bar(hwnd, lp);
+                let at = (y as u16 as u32) << 16 | x as u16 as u32;
+                SendMessageW(BAR.get(), msg, Some(wp), Some(LPARAM(at as i32 as isize)))
+            }
+            WM_MOUSEWHEEL => SendMessageW(BAR.get(), msg, Some(wp), Some(lp)),
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
@@ -1424,6 +1576,7 @@ fn tick(on: bool, label: &str) -> String {
 }
 
 const FIRST_WINDOW: usize = 100;
+const RECENT_FILE: usize = 10_000;
 
 fn window_items(windows: &[HWND]) -> Vec<(usize, String)> {
     windows
@@ -1584,6 +1737,12 @@ fn left_click(hwnd: HWND, hit: Hit) {
             let Some(Some((key, windows))) = with(|a| a.groups.get(i).map(|g| (g.key.clone(), g.windows.clone()))) else {
                 return;
             };
+            // Shift: another window. Ctrl+Shift: as administrator.
+            let held = |k: VIRTUAL_KEY| unsafe { GetAsyncKeyState(k.0 as i32) } < 0;
+            if held(VK_SHIFT) {
+                panel::close();
+                return if held(VK_CONTROL) { apps::launch_as_admin(&key) } else { apps::launch(&key) };
+            }
             match windows[..] {
                 [] => apps::launch(&key),
                 [h] => unsafe {
@@ -1604,7 +1763,119 @@ fn left_click(hwnd: HWND, hit: Hit) {
                 }
             }
         }
+        Hit::Desktop => press_win_plus(VK_D),
         Hit::Icon(_) | Hit::None => {}
+    }
+}
+
+/// Windows key + a number: open that app, switch to it, or go through its windows.
+fn go_to(i: usize, another: bool) {
+    let Some(Some((key, windows, active))) = with(|a| a.groups.get(i).map(|g| (g.key.clone(), g.windows.clone(), a.active))) else { return };
+    panel::close();
+    if start::is_open() {
+        start::close();
+    }
+    if windows.is_empty() || another {
+        return apps::launch(&key);
+    }
+    match windows.iter().position(|w| *w == active) {
+        Some(_) if windows.len() == 1 => unsafe {
+            let _ = ShowWindowAsync(windows[0], SW_MINIMIZE);
+        },
+        Some(n) => bring(windows[(n + 1) % windows.len()]),
+        None => bring(last_used(&windows)),
+    }
+}
+
+/// The one of these that was in front last.
+fn last_used(windows: &[HWND]) -> HWND {
+    apps::list_windows().into_iter().find(|h| windows.contains(h)).unwrap_or(windows[0])
+}
+
+/// Switch to a window without a click to allow it.
+fn bring(h: HWND) {
+    let nothing = INPUT { r#type: INPUT_MOUSE, ..Default::default() };
+    unsafe {
+        SendInput(&[nothing], size_of::<INPUT>() as i32);
+    }
+    activate(h);
+}
+
+/// Windows' own tool for picking part of the screen.
+pub fn screenshot() {
+    apps::launch("ms-screenclip:");
+}
+
+/// Scrolling: through an app's windows, or else the volume.
+fn wheel(up: bool) {
+    let Some(hover) = with(|a| a.hover) else { return };
+    match hover {
+        Hit::App(i) => {
+            let Some(Some((windows, active))) = with(|a| a.groups.get(i).map(|g| (g.windows.clone(), a.active))) else { return };
+            if windows.len() > 1 {
+                let n = windows.len();
+                let next = windows.iter().position(|w| *w == active).map(|k| (k + if up { n - 1 } else { 1 }) % n);
+                let h = next.map_or_else(|| last_used(&windows), |k| windows[k]);
+                with(|a| a.active = h); // so fast scrolling goes on from here
+                bring(h);
+            }
+        }
+        Hit::Volume => drop(with(|a| a.audio.as_ref().map(|s| s.step(if up { 2 } else { -2 })))),
+        Hit::None | Hit::Song | Hit::Previous | Hit::Play | Hit::Next => volume_key(if up { VK_VOLUME_UP.0 } else { VK_VOLUME_DOWN.0 }),
+        _ => {}
+    }
+}
+
+// ---------- dragging files over the bar ----------
+
+pub fn drag_began(files: bool) {
+    with(|a| a.guest = Some(files));
+}
+
+/// Something is held over the bar here. True if it may be dropped.
+pub fn drag_over(x: i32, y: i32) -> bool {
+    let (hwnd, r) = (BAR.get(), bar_place());
+    unsafe {
+        let _ = KillTimer(Some(hwnd), TIMER_LEFT);
+    }
+    with(|a| {
+        let hit = a.hit(x - r.left, y - r.top);
+        if a.hover != hit {
+            a.hover = hit;
+            a.redraw();
+            unsafe {
+                SetTimer(Some(hwnd), TIMER_SPRING, 450, None);
+            }
+        }
+        let fits = match hit {
+            Hit::App(i) => a.groups.get(i).is_some_and(|g| g.key.to_lowercase().ends_with(".exe")),
+            Hit::None | Hit::Start => true,
+            _ => false,
+        };
+        fits && a.guest == Some(true)
+    }) == Some(true)
+}
+
+pub fn drag_ended() {
+    let hwnd = BAR.get();
+    unsafe {
+        let _ = KillTimer(Some(hwnd), TIMER_SPRING);
+        SetTimer(Some(hwnd), TIMER_LEFT, 30, None);
+    }
+}
+
+pub fn dropped(x: i32, y: i32, files: Vec<String>) {
+    let r = bar_place();
+    let app = with(|a| match a.hit(x - r.left, y - r.top) {
+        Hit::App(i) => a.groups.get(i).map(|g| g.key.clone()),
+        _ => None,
+    });
+    match app.flatten() {
+        Some(key) => {
+            let all: Vec<String> = files.iter().map(|f| format!("\"{f}\"")).collect();
+            apps::launch_with(&key, &all.join(" "));
+        }
+        None => files.iter().take(10).for_each(|f| set_pinned(&apps::as_pin(f), true)),
     }
 }
 
@@ -1637,10 +1908,41 @@ fn right_click(hwnd: HWND, hit: Hit) {
         if !items.is_empty() {
             items.push((0, String::new()));
         }
+        // What was opened with this app lately, or the usual folders.
+        let files: Vec<String> = if key.to_lowercase().ends_with("\\explorer.exe") {
+            apps::user_folders()
+        } else {
+            // By name: the same program can be in more than one place.
+            let name = |p: &str| p.rsplit('\\').next().unwrap_or("").to_lowercase();
+            let mine = name(&key);
+            let is_it = |exe: &str, id: &str| (!exe.is_empty() && name(exe) == mine) || (!id.is_empty() && apps::same(&key, &format!("app:{id}")));
+            with(|a| a.opened.iter().filter(|o| is_it(&o.1, &o.2)).take(7).map(|o| o.0.clone()).collect()).unwrap_or_default()
+        };
+        for (i, f) in files.iter().enumerate() {
+            let name = f.rsplit('\\').next().unwrap_or(f);
+            items.push((RECENT_FILE + i, name.chars().take(50).collect()));
+        }
+        if !files.is_empty() {
+            items.push((0, String::new()));
+        }
         items.push((1, if windows.is_empty() { format!("Open {name}") } else { "New window".into() }));
+        let private = apps::private_window(&key);
+        if let Some((label, _)) = private {
+            items.push((4, label.into()));
+        }
+        let program = !key.starts_with("app:") && key.to_lowercase().ends_with(".exe");
+        let explorer = key.to_lowercase().ends_with("\\explorer.exe");
+        if program && !explorer {
+            items.push((5, "Run as administrator".into()));
+            items.push((6, "Show in folder".into()));
+        }
+        items.push((0, String::new()));
         items.push((2, if pinned { "Remove from taskbar" } else { "Keep on taskbar" }.into()));
         if !windows.is_empty() {
             items.push((3, if windows.len() > 1 { "Close all windows" } else { "Close window" }.into()));
+            if program && !explorer {
+                items.push((7, "Force quit".into()));
+            }
         }
         match menu::run(hwnd, &items) {
             1 => apps::launch(&key),
@@ -1652,6 +1954,19 @@ fn right_click(hwnd: HWND, hit: Hit) {
                     unsafe {
                         let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
                     }
+                }
+            }
+            4 => {
+                if let Some((_, how)) = private {
+                    apps::launch_with(&key, how);
+                }
+            }
+            5 => apps::launch_as_admin(&key),
+            6 => apps::show_in_folder(&key),
+            7 => apps::force_quit(&windows),
+            id if id >= RECENT_FILE => {
+                if let Some(f) = files.get(id - RECENT_FILE) {
+                    apps::launch(f);
                 }
             }
             id if id >= FIRST_WINDOW => {
@@ -1749,6 +2064,7 @@ pub fn command(id: usize) {
                 SetTimer(Some(hwnd), TIMER_AWAY, 150, None);
             }
         }
+        43 => change(&|a| a.settings.left = !s.left),
         37 => {
             let on = !update::ON.load(Ordering::Relaxed);
             update::ON.store(on, Ordering::Relaxed);
@@ -1893,6 +2209,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             set_hover(hwnd, hit());
         }
+        // Between the bar and the line at the edge it hasn't really left.
+        WM_MOUSELEAVE if on_bar_or_edge() => {}
         WM_MOUSELEAVE => {
             with(|a| a.pressed = Hit::None);
             set_hover(hwnd, Hit::None);
@@ -1945,6 +2263,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MBUTTONUP => middle_click(hit()),
         WM_RBUTTONDOWN => {
             tell_tray(hit(), WM_RBUTTONDOWN);
+            with(|a| a.loader.send(loader::Job::Opened).ok());
         }
         WM_RBUTTONUP => {
             let h = hit();
@@ -1955,13 +2274,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEWHEEL => {
             // Wheel coordinates are screen-relative, so use the hovered item instead.
             let up = (wp.0 >> 16) as i16 > 0;
-            with(|a| {
-                if a.hover == Hit::Volume {
-                    if let Some(s) = &a.audio {
-                        s.step(if up { 2 } else { -2 });
-                    }
-                }
-            });
+            wheel(up);
         }
         WM_VOLUME => {
             // Keep the percentage in the tooltip live while scrolling.
@@ -1992,6 +2305,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             watch_edge();
             with(|a| {
                 a.battery = battery();
+                a.redraw();
+            });
+        }
+        WM_TIMER if wp.0 == TIMER_SPRING => {
+            // Held over an app for a moment: show its window, to drop it there.
+            let _ = KillTimer(Some(hwnd), TIMER_SPRING);
+            let windows = with(|a| match a.hover {
+                Hit::App(i) if a.guest.is_some() => a.groups.get(i).map(|g| g.windows.clone()),
+                _ => None,
+            });
+            if let Some(Some(w)) = windows {
+                if !w.is_empty() {
+                    bring(last_used(&w));
+                }
+            }
+        }
+        WM_TIMER if wp.0 == TIMER_LEFT => {
+            let _ = KillTimer(Some(hwnd), TIMER_LEFT);
+            with(|a| {
+                a.guest = None;
+                a.hover = Hit::None;
                 a.redraw();
             });
         }
@@ -2048,7 +2382,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = KillTimer(Some(hwnd), TIMER_CLIP);
             }
         }
-        WM_WIN_KEY if wp.0 != 0 => volume_key(wp.0 as u16),
+        WM_WIN_KEY if (0x31..=0x39).contains(&wp.0) => go_to(wp.0 - 0x31, lp.0 != 0),
+        WM_WIN_KEY if wp.0 != 0 && wp.0 != 0x53 => volume_key(wp.0 as u16),
         // The bar goes behind full-screen windows; show it with the menu.
         WM_WIN_KEY => {
             if let Some((dpi, top)) = with(|a| (a.dpi, a.settings.top)) {
@@ -2107,12 +2442,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_LOADED => {
-            if let loader::Done::App { key, name, icon } = *Box::from_raw(lp.0 as *mut loader::Done) {
+            let done = *Box::from_raw(lp.0 as *mut loader::Done);
+            if let loader::Done::Opened(files) = done {
+                with(|a| a.opened = files);
+            } else if let loader::Done::App { key, name, icon } = done {
                 with(|a| {
                     a.waiting.retain(|k| *k != key);
                     if let Some(g) = a.groups.iter_mut().find(|g| g.key == key) {
                         g.name = name.clone();
                         a.names.insert(key.clone(), name);
+                        if let Some(rgb) = icon.as_ref().and_then(vinyl::main_color) {
+                            a.colors.insert(key.clone(), rgb);
+                        }
                         a.icons.insert(key, icon);
                         a.redraw();
                     }
@@ -2253,6 +2594,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     watch_edge();
                     refresh_later(hwnd);
                 }
+                HSHELL_REDRAW => {
+                    // The title changed, perhaps the number of messages in it.
+                    with(|a| {
+                        if a.groups.iter_mut().find(|g| g.windows.contains(&h)).is_some_and(|g| g.count()) {
+                            a.redraw();
+                        }
+                    });
+                }
                 HSHELL_FLASH => {
                     with(|a| {
                         if a.active != h && !a.flashing.contains(&h) {
@@ -2308,7 +2657,7 @@ fn main() -> windows::core::Result<()> {
             }
         }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        windows::Win32::System::Ole::OleInitialize(None)?;
         // This thread does very little, but its frames should be on time.
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         theme::dark_menus();
@@ -2351,6 +2700,7 @@ fn main() -> windows::core::Result<()> {
             text: HFONT::default(),
             glyph: HFONT::default(),
             small: HFONT::default(),
+            tiny: HFONT::default(),
             theme: Theme::read(),
             settings: Settings::load(),
             groups: vec![],
@@ -2396,6 +2746,9 @@ fn main() -> windows::core::Result<()> {
             away: false,
             out: Spring::new(1.0),
             edge: HWND::default(),
+            colors: HashMap::new(),
+            opened: vec![],
+            guest: None,
         };
         theme::STYLE.store(app.settings.glass, Ordering::Relaxed);
         theme::PALETTE.store(app.settings.palette, Ordering::Relaxed);
@@ -2410,6 +2763,9 @@ fn main() -> windows::core::Result<()> {
         app.refresh();
         BAR.set(hwnd);
         app.edge = make_edge(inst)?;
+        dropping::accept(hwnd, false);
+        dropping::accept(app.edge, true);
+        let _ = app.loader.send(loader::Job::Opened);
         APP.with(|a| *a.borrow_mut() = Some(app));
 
         start::create(hwnd, inst)?;

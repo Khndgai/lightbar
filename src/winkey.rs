@@ -45,6 +45,21 @@ unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         if take_escape(k.vkCode as u16, !k.flags.contains(LLKHF_UP), held(VK_CONTROL) && !held(VK_SHIFT) && !held(VK_MENU)) {
             return LRESULT(1);
         }
+        if !k.flags.contains(LLKHF_INJECTED) {
+            let plain = !held(VK_CONTROL) && !held(VK_MENU);
+            let shift = held(VK_SHIFT);
+            match shortcut(k.vkCode as u16, !k.flags.contains(LLKHF_UP), plain, shift) {
+                Taken::No => {}
+                Taken::Again => return LRESULT(1),
+                Taken::First => {
+                    // As below: Windows needs to see some key with the Windows key.
+                    let key = |flags| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0xE8), dwFlags: flags, ..Default::default() } } };
+                    SendInput(&[key(Default::default()), key(KEYEVENTF_KEYUP)], size_of::<INPUT>() as i32);
+                    let _ = PostMessageW(Some(HWND(BAR.load(Relaxed) as _)), MESSAGE.load(Relaxed) as u32, WPARAM(k.vkCode as usize), LPARAM(shift as isize));
+                    return LRESULT(1);
+                }
+            }
+        }
         // Skip presses made by programs, our own included.
         if !k.flags.contains(LLKHF_INJECTED) && pressed(k.vkCode as u16, !k.flags.contains(LLKHF_UP)) {
             // Windows must not see the key go down and up with nothing in
@@ -66,6 +81,36 @@ unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 
 fn held(k: VIRTUAL_KEY) -> bool {
     unsafe { GetAsyncKeyState(k.0 as i32) < 0 }
+}
+
+#[derive(PartialEq, Debug)]
+enum Taken {
+    No,
+    First,
+    Again,
+}
+
+/// Windows key + 1 to 9 for the apps on the bar (with Shift: a new window),
+/// and Windows key + S to search.
+fn shortcut(vk: u16, down: bool, plain: bool, shift: bool) -> Taken {
+    let bit = match vk {
+        0x31..=0x39 => 1 << (vk - 0x31 + 4),
+        0x53 => 1 << 13,
+        _ => return Taken::No,
+    };
+    if !down {
+        return if TAKEN.fetch_and(!bit, Relaxed) & bit != 0 { Taken::Again } else { Taken::No };
+    }
+    if TAKEN.load(Relaxed) & bit != 0 {
+        return Taken::Again;
+    }
+    // Windows key + Shift + S is for screenshots.
+    if !DOWN.load(Relaxed) || !ON.load(Relaxed) || !plain || (vk == 0x53 && shift) {
+        return Taken::No;
+    }
+    TAKEN.fetch_or(bit, Relaxed);
+    ALONE.store(false, Relaxed);
+    Taken::First
 }
 
 /// Ctrl+Esc is the other way to open the start menu.
@@ -136,6 +181,8 @@ fn pressed(vk: u16, down: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The tests share the key states.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     #[test]
     fn volume_keys_only_when_wanted() {
         let up = VK_VOLUME_UP.0;
@@ -154,7 +201,24 @@ mod tests {
         assert!(!take_escape(0x41, true, true));
     }
     #[test]
+    fn number_shortcuts() {
+        let _one = ONE.lock();
+        let one = 0x31;
+        assert_eq!(shortcut(one, true, true, false), Taken::No); // just typing
+        assert_eq!(shortcut(one, false, true, false), Taken::No);
+        DOWN.store(true, Relaxed);
+        assert_eq!(shortcut(one, true, true, false), Taken::First);
+        assert_eq!(shortcut(one, true, true, false), Taken::Again);
+        DOWN.store(false, Relaxed);
+        assert_eq!(shortcut(one, false, true, false), Taken::Again); // the release belongs to it
+        DOWN.store(true, Relaxed);
+        assert_eq!(shortcut(0x53, true, true, true), Taken::No); // screenshots stay
+        assert_eq!(shortcut(one, true, false, false), Taken::No); // Ctrl or Alt too
+        DOWN.store(false, Relaxed);
+    }
+    #[test]
     fn only_a_lone_press_counts() {
+        let _one = ONE.lock();
         let (w, e) = (VK_LWIN.0, 0x45);
         assert!(!pressed(w, true) && pressed(w, false));
         assert!(!pressed(w, true) && !pressed(w, true) && pressed(w, false)); // held down
